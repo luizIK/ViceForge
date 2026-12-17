@@ -682,6 +682,30 @@ fn pressure_on() -> bool {
     small_card_switch("CLANCY_STREAM_PRESSURE", &ON)
 }
 
+/// ViceForge: whether the streaming pressure follows the card's memory alone
+/// (`CLANCY_STREAM_PRESSURE_STEADY`, on by default on a small card, where the
+/// pressure is on; `0`: Clancy 1.9.8's own steps). On an 8 GB card with
+/// another frame generator on top (OptiScaler's XeFG) the card sat at its
+/// target and the pool at its budget, and the refusals the title retries
+/// without end raised the pressure to the top within half a second; the calm
+/// after it let it down level by level, the textures came back, the refusals
+/// raised it again: things a little way off went blurred and sharp again in a
+/// cycle, with a hitch at every change (a session of 12 minutes: 18 changes,
+/// 0 to 4 and back). Steady, the refusals at the pool's budget are left to the
+/// title's own fit, as before 1.9.8 (its pool budget, `crate::pager`): the
+/// level is raised by the card alone, to [`CARD_OVER_MOST`] past its target and
+/// to the top past its budget, where the system would move memory out.
+fn pressure_steady() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    small_card_switch("CLANCY_STREAM_PRESSURE_STEADY", &ON)
+}
+
+/// [`pressure_steady`]'s sample: refusals count only with the card past its
+/// budget ([`card_most`] at [`MOST_PRESSURE`]).
+fn steady_sample(s: Sample, steady: bool) -> Sample {
+    if steady && s.card_most < MOST_PRESSURE { Sample { refused: 0, ..s } } else { s }
+}
+
 /// Steps the pressure once for the title's frame `frame`; called as the
 /// frame begins (`crate::frame`). A second call for the same frame does
 /// nothing.
@@ -710,7 +734,8 @@ pub(crate) fn pressure_tick(frame: u64) {
     if frame.is_multiple_of(SUMMARY_FRAMES) {
         summary(p.level, used, budget, refused);
     }
-    if let Some(level) = pressure_on().then(|| p.step(Sample { refused: short, pool_milli, card_most })).flatten() {
+    let sample = steady_sample(Sample { refused: short, pool_milli, card_most }, pressure_steady());
+    if let Some(level) = pressure_on().then(|| p.step(sample)).flatten() {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,
@@ -1411,6 +1436,22 @@ mod placement_budget_tests {
         assert!(!reserve_placement(&placed, 25, 24, 0));
         assert!(!reserve_placement(&placed, 0, u64::MAX, u64::MAX));
         assert_eq!(placed.load(Relaxed), 8);
+    }
+
+    /// ViceForge's steady pressure: refusals alone raise nothing; the card past
+    /// its target raises to [`CARD_OVER_MOST`] and holds there; past its budget,
+    /// to the top, refusals counted.
+    #[test]
+    fn a_steady_pressure_follows_the_card_alone() {
+        let hot = Sample { refused: 5000, pool_milli: 1000, card_most: 0 };
+        assert_eq!(steady_sample(hot, false).refused, 5000);
+        let mut p = Pressure::default();
+        assert!(run(&mut p, steady_sample(hot, true), 10_000).is_empty());
+        let over = Sample { refused: 5000, pool_milli: 1000, card_most: CARD_OVER_MOST };
+        assert_eq!(run(&mut p, steady_sample(over, true), 10_000), [1, 2]);
+        let past = Sample { refused: 0, pool_milli: 500, card_most: MOST_PRESSURE };
+        assert_eq!(steady_sample(Sample { refused: 7, ..past }, true).refused, 7);
+        assert_eq!(run(&mut p, steady_sample(past, true), 10_000), [3, 4]);
     }
 
     const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_most: 0 };
