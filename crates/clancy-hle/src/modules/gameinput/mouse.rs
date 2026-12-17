@@ -3107,6 +3107,9 @@ pub fn handle_window_message(
                 return false;
             }
             if !owns_capture(target) {
+                if crate::pausequit::try_click(hwnd, lparam) {
+                    return true;
+                }
                 if super::maps_keys() && set_capture(hwnd, true) {
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     return true;

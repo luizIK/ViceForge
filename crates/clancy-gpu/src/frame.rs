@@ -36,6 +36,160 @@ static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
 /// When the last frame began, for even pacing ([`even_pacing`]).
 static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
+/// When the last swap-chain present occurred, for `CLANCY_OUTPUT_FPS` pacing.
+static LAST_PRESENT: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn parse_output_fps(raw: Option<&str>) -> Option<u32> {
+    raw.and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|fps| (15..=240).contains(fps))
+}
+
+/// Optional final displayed FPS cap (`CLANCY_OUTPUT_FPS`: 15..=240, unset/0 = off).
+/// Frame-generation aware: with MVFG 4x active, `CLANCY_OUTPUT_FPS=60` targets
+/// 15.0 base FPS (66.67 ms/present) so displayed output locks to 60.0 FPS; with
+/// XeSS 2x active, `CLANCY_OUTPUT_FPS=30` targets 15.0 base FPS -> 30.0 FPS.
+fn output_fps() -> Option<u32> {
+    static FPS: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *FPS.get_or_init(|| {
+        let fps = parse_output_fps(std::env::var("CLANCY_OUTPUT_FPS").ok().as_deref());
+        if let Some(fps) = fps {
+            tracing::info!(
+                output_fps = fps,
+                "frame pacing: output FPS cap enabled (CLANCY_OUTPUT_FPS={fps}, frame-generation aware)"
+            );
+        }
+        fps
+    })
+}
+
+fn fg_multiplier_for_cap() -> u32 {
+    if crate::xefg::presents() {
+        crate::xefg::status().map_or(1, |(_, mult)| mult.max(1))
+    } else {
+        let active = crate::dlssfg::active_generated_each();
+        if active > 0 {
+            active + 1
+        } else if crate::slfg::live() && crate::dlssfg::asked_count() != 0 {
+            crate::dlssfg::asked_count() + 1
+        } else {
+            1
+        }
+    }
+}
+
+fn compute_output_interval(output_fps: Option<u32>, fg_multiplier: u32) -> Option<Duration> {
+    let fps = output_fps?;
+    let mult = u64::from(fg_multiplier.max(1));
+    let us = (1_000_000u64 * mult + u64::from(fps) / 2) / u64::from(fps);
+    Some(Duration::from_micros(us.max(1)))
+}
+
+fn output_cap_interval() -> Option<Duration> {
+    compute_output_interval(output_fps(), fg_multiplier_for_cap())
+}
+
+struct HighResTimer(windows_sys::Win32::Foundation::HANDLE);
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: handle created by `CreateWaitableTimerExW` in this thread.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+}
+
+thread_local! {
+    static HIGH_RES_TIMER: HighResTimer = {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, TIMER_ALL_ACCESS,
+        };
+        // SAFETY: null security attributes and unnamed timer; returns null on failure.
+        let h = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        HighResTimer(h)
+    };
+}
+
+/// Sleeps for `dur` with sub-millisecond accuracy via a high-resolution Windows
+/// waitable timer plus a short (<0.5 ms) spin tail.
+fn sleep_precise(dur: Duration) {
+    if dur.is_zero() {
+        return;
+    }
+    let deadline = Instant::now() + dur;
+    const SPIN_TAIL: Duration = Duration::from_micros(450);
+    if let Some(wait) = dur.checked_sub(SPIN_TAIL)
+        && !wait.is_zero()
+    {
+        let waited = HIGH_RES_TIMER.with(|timer| {
+            if timer.0.is_null() {
+                return false;
+            }
+            let ticks = (wait.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+            let due = -ticks;
+            // SAFETY: valid timer handle and stack `due` pointer; non-periodic, no APC.
+            unsafe {
+                let ok = windows_sys::Win32::System::Threading::SetWaitableTimer(
+                    timer.0,
+                    &due,
+                    0,
+                    None,
+                    std::ptr::null(),
+                    0,
+                );
+                if ok == 0 {
+                    return false;
+                }
+                windows_sys::Win32::System::Threading::WaitForSingleObject(
+                    timer.0,
+                    windows_sys::Win32::System::Threading::INFINITE,
+                );
+            }
+            true
+        });
+        if !waited {
+            std::thread::sleep(wait);
+        }
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
+
+/// Enforces `CLANCY_OUTPUT_FPS` right at the swap-chain present boundary so
+/// present-to-present cadence stays flat across MVFG 2x-6x, XeSS 2x-4x, FSR,
+/// DLSS and native rendering. No-op when `CLANCY_OUTPUT_FPS` is unset.
+pub(crate) fn pace_before_present() {
+    let Some(target_interval) = output_cap_interval() else {
+        return;
+    };
+    let now = Instant::now();
+    let deadline = {
+        let last = LAST_PRESENT.lock().unwrap_or_else(|e| e.into_inner());
+        last.map(|prev| prev + target_interval)
+    };
+    if let Some(target) = deadline {
+        if let Some(remaining) = target.checked_duration_since(now) {
+            sleep_precise(remaining);
+        }
+        let after = Instant::now();
+        let mut last = LAST_PRESENT.lock().unwrap_or_else(|e| e.into_inner());
+        *last = Some(if after.saturating_duration_since(target) < Duration::from_millis(2) {
+            target
+        } else {
+            after
+        });
+    } else {
+        *LAST_PRESENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+    }
+}
 
 /// Even pacing: frames begin at least one interval apart, never sooner to catch up (see
 /// [`wait`]). (Zelbrad/VIda-CLANCY 6426a77.) `CLANCY_EVEN_PACING=1` always, `0` never; unset,
@@ -65,7 +219,7 @@ fn even_pacing() -> bool {
     match mode {
         Mode::Always => true,
         Mode::Never => false,
-        Mode::WithFsr => crate::dlssfg::fsr_generating(),
+        Mode::WithFsr => crate::dlssfg::fsr_generating() || output_fps().is_some(),
     }
 }
 
@@ -225,15 +379,14 @@ pub(crate) extern "system" fn wait(
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    let even = origin && even_pacing() && limit >= clock_interval();
+    let target_interval = output_cap_interval().map_or(clock_interval(), |cap| cap.max(clock_interval()));
+    let even = origin && even_pacing() && limit >= interval;
     if even {
-        // Even pacing (`CLANCY_EVEN_PACING=1`): a frame begins one interval after the last one
-        // began, or at once if it is late, but never sooner. On the grid a late frame is
-        // followed by one begun at once to catch up (presents 14 ms apart after 45 ms ones at a
-        // 33 ms cap), which frame generation shows as a judder.
+        // Even pacing (`CLANCY_EVEN_PACING=1` or `CLANCY_OUTPUT_FPS`): a frame begins one interval
+        // after the last one began, or at once if it is late, but never sooner.
         let begun = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        wait = begun.map_or(Duration::ZERO, |b| (b + clock_interval()).saturating_duration_since(now));
+        wait = begun.map_or(Duration::ZERO, |b| (b + target_interval).saturating_duration_since(now));
     } else if limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
@@ -245,14 +398,18 @@ pub(crate) extern "system" fn wait(
         std::thread::sleep(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        if even && output_fps().is_some() {
+            sleep_precise(wait);
+        } else {
+            std::thread::sleep(wait);
+        }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         if even {
             // The begin kept on the even schedule when on time (the sleep's few hundred
             // microseconds over do not add up), moved to now when late.
             let now = Instant::now();
             let mut begun = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
-            let target = begun.map_or(now, |b| b + clock_interval());
+            let target = begun.map_or(now, |b| b + target_interval);
             *begun = Some(if now.saturating_duration_since(target) < Duration::from_millis(2) { target } else { now });
         }
         S_OK
@@ -305,4 +462,33 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod output_fps_tests {
+    use super::{Duration, compute_output_interval, parse_output_fps};
+
+    #[test]
+    fn parses_valid_output_fps_bounds() {
+        assert_eq!(parse_output_fps(None), None);
+        assert_eq!(parse_output_fps(Some("0")), None);
+        assert_eq!(parse_output_fps(Some("14")), None);
+        assert_eq!(parse_output_fps(Some("15")), Some(15));
+        assert_eq!(parse_output_fps(Some(" 60 ")), Some(60));
+        assert_eq!(parse_output_fps(Some("240")), Some(240));
+        assert_eq!(parse_output_fps(Some("241")), None);
+    }
+
+    #[test]
+    fn scales_base_interval_by_fg_multiplier() {
+        assert_eq!(compute_output_interval(None, 4), None);
+        // 30 FPS output with 2x FG -> 15 FPS base (66.667 ms)
+        assert_eq!(compute_output_interval(Some(30), 2), Some(Duration::from_micros(66_667)));
+        // 60 FPS output with MVFG 4x -> 15 FPS base (66.667 ms)
+        assert_eq!(compute_output_interval(Some(60), 4), Some(Duration::from_micros(66_667)));
+        // 80 FPS output with MVFG 4x -> 20 FPS base (50.000 ms)
+        assert_eq!(compute_output_interval(Some(80), 4), Some(Duration::from_micros(50_000)));
+        // Native (1x) 60 FPS -> 16.667 ms
+        assert_eq!(compute_output_interval(Some(60), 1), Some(Duration::from_micros(16_667)));
+    }
 }

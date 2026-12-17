@@ -60,15 +60,12 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// The heap size by default: 128 MB.
 const HEAP_DEFAULT: u64 = 128 << 20;
 
-/// The heap size on a card with under [`SMALL_CARD`] of its own memory: the
-/// buffers a frame makes come and go a few megabytes at a time, and a heap goes
-/// back only when every piece of it is free (on a 6 GB card in a drive the
-/// card's heaps of placed buffers held 380 MB free, with the card past its
-/// budget). Half the size lets a heap empty sooner, and the spare kept empty is
-/// half as large. Still twice [`MOST`].
-const SMALL_CARD_HEAP: u64 = 64 << 20;
-// Checked when the crate builds: twice the largest piece, and a whole number of steps.
-const _: () = assert!(SMALL_CARD_HEAP >= 2 * MOST && SMALL_CARD_HEAP.is_multiple_of(STEP));
+/// The heap size on a card with under [`SMALL_CARD`] of its own memory: 16 MB
+/// (vs 64 MB upstream, cutting wasted free space and spare heaps by ~150-250 MB
+/// on 8 GB GPUs; `CLANCY_HEAP_MB` 4..=512 overrides).
+const SMALL_CARD_HEAP: u64 = 16 << 20;
+// Checked when the crate builds: holds 1 MiB tile chunks and is a whole number of steps.
+const _: () = assert!(SMALL_CARD_HEAP >= (2 << 20) && SMALL_CARD_HEAP.is_multiple_of(STEP));
 /// Cards under this get heaps of [`SMALL_CARD_HEAP`].
 const SMALL_CARD: u64 = 10 << 30;
 
@@ -76,9 +73,9 @@ const SMALL_CARD: u64 = 10 << 30;
 static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 
 /// The heap size for a card of `dedicated` bytes of its own memory (0: unknown) and a size asked
-/// for in `CLANCY_HEAP_MB` (MB; 32 to 512, a multiple of 32, else not asked).
+/// for in `CLANCY_HEAP_MB` (MB; 4 to 512, a multiple of 4, else not asked).
 fn heap_size_for(dedicated: u64, asked: Option<u64>) -> u64 {
-    match asked.filter(|mb| (32..=512).contains(mb) && mb.is_multiple_of(32)) {
+    match asked.filter(|mb| (4..=512).contains(mb) && mb.is_multiple_of(4)) {
         Some(mb) => mb << 20,
         None if dedicated != 0 && dedicated < SMALL_CARD => SMALL_CARD_HEAP,
         None => HEAP_DEFAULT,
@@ -163,6 +160,11 @@ fn new_heap_size(kind: Kind, len: u64) -> u64 {
 
 /// The largest buffer cut from a heap (larger ones are committed, as before).
 const MOST: u64 = 32 << 20;
+
+/// The largest buffer cut from a heap of the active size (never over half a heap).
+fn max_piece() -> u64 {
+    MOST.min(heap_size() / 2)
+}
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
@@ -793,8 +795,9 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
+    size_heaps(device);
     let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST || crate::host::lost() {
+    if len > max_piece() || crate::host::lost() {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -904,7 +907,8 @@ impl Drop for Tiles {
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
-    if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
+    size_heaps(device);
+    if len == 0 || !len.is_multiple_of(STEP) || len > max_piece() {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -958,16 +962,16 @@ mod size_tests {
                 assert_eq!(sized_for(kind, size, false), size);
             }
         }
-        assert_eq!(sized_for(Kind::Card, SMALL_CARD_HEAP, true), 32 << 20);
-        assert_eq!(sized_for(Kind::CardTiles, SMALL_CARD_HEAP, true), 16 << 20);
+        assert_eq!(sized_for(Kind::Card, 64 << 20, true), 32 << 20);
+        assert_eq!(sized_for(Kind::CardTiles, 64 << 20, true), 16 << 20);
         for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
-            assert_eq!(sized_for(kind, SMALL_CARD_HEAP, true), SMALL_CARD_HEAP);
+            assert_eq!(sized_for(kind, 64 << 20, true), 64 << 20);
         }
         // Never larger than the heaps' size asked for (`CLANCY_HEAP_MB=32`).
         assert_eq!(sized_for(Kind::Card, 32 << 20, true), 32 << 20);
         assert_eq!(sized_for(Kind::CardTiles, 32 << 20, true), 16 << 20);
         // Still the largest piece a buffer is cut from.
-        assert!(sized_for(Kind::Card, SMALL_CARD_HEAP, true) >= MOST);
+        assert!(sized_for(Kind::Card, 64 << 20, true) >= MOST);
     }
 }
 

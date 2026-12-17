@@ -15,41 +15,53 @@ impl App {
         self.page_game(ui);
     }
 
-    /// Home's top: the brand's block, charcoal going into deep red, the mark faded behind, with
-    /// the state, the version, the PC's facts and the shortcuts.
+    /// Home's top: ViceForge midnight-cyan hero banner with dual accent edge, faded V watermark,
+    /// status heading, 3-card live hardware & pipeline telemetry strip, and quick actions.
     fn hero(&mut self, ui: &mut egui::Ui) {
         let width = ui.available_width();
         let top = ui.cursor().top();
-        // The block's place in the paint order, before what is laid out on it.
         let back = ui.painter().add(egui::Shape::Noop);
-        let inner = egui::Frame::new().inner_margin(egui::Margin { left: 28, right: 28, top: 24, bottom: 22 }).show(ui, |ui| {
-            ui.set_width(width - 56.0);
+        let inner = egui::Frame::new().inner_margin(egui::Margin { left: 26, right: 26, top: 22, bottom: 20 }).show(ui, |ui| {
+            ui.set_width((width - 52.0).max(280.0));
             let ok = self.ok();
             let title = if ok { self.t("hero_ready") } else { self.t("hero_missing") };
-            ui.label(RichText::new(title.to_uppercase()).font(cond(24.0)).color(c::TEXT));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title.to_uppercase()).font(cond(23.0)).color(c::TEXT));
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(c::CHIP)
+                    .stroke(Stroke::new(1.0, c::ACCENT))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(8, 2))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("VICEFORGE 3.2").font(small()).color(c::ACCENT));
+                    });
+            });
             let sub = match &self.check {
                 Check::New(r) => fmt(self.t("upd_banner"), &[&r.version_text()]),
                 _ => fmt(self.t("hero_sub"), &[&self.root.version]),
             };
-            ui.label(RichText::new(sub).font(desc()).color(if matches!(self.check, Check::New(_)) { c::ACCENT } else { c::SUB }));
+            ui.label(RichText::new(sub).font(desc()).color(if matches!(self.check, Check::New(_)) { c::CTA } else { c::SUB }));
             ui.add_space(14.0);
-            self.facts(ui);
-            ui.add_space(4.0);
+            self.telemetry_cards(ui);
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
                 let busy = self.preparing.is_some() || self.task.is_some();
                 if ui.add_enabled_ui(!busy, |ui| button(ui, self.t("t_prepare"), false, 0.0, 34.0)).inner.on_hover_text(self.t("t_prepare_note")).clicked() {
                     self.prepare_shaders();
                 }
+                if button(ui, self.t("tab_graphics"), false, 0.0, 34.0).clicked() {
+                    self.page = PAGES.iter().position(|p| p.0 == "graphics").unwrap_or(1);
+                }
                 if button(ui, self.t("tab_support"), false, 0.0, 34.0).clicked() {
-                    self.page = PAGES.iter().position(|p| p.0 == "support").unwrap_or(0);
+                    self.page = PAGES.iter().position(|p| p.0 == "support").unwrap_or(4);
                 }
             });
         });
-        // Behind what was laid out: the block and the mark.
         let rect = Rect::from_min_max(pos2(ui.min_rect().left(), top), pos2(ui.min_rect().left() + width, inner.response.rect.bottom()));
         let mut shapes = Vec::new();
         let mut mesh = egui::Mesh::default();
-        let (left, right) = (Color32::from_rgb(0x34, 0x10, 0x14), Color32::from_rgb(0x1A, 0x18, 0x1B));
+        let (left, right) = (Color32::from_rgb(0x0E, 0x26, 0x38), Color32::from_rgb(0x11, 0x1A, 0x28));
         mesh.colored_vertex(rect.left_top(), left);
         mesh.colored_vertex(rect.right_top(), right);
         mesh.colored_vertex(rect.right_bottom(), right);
@@ -57,41 +69,94 @@ impl App {
         mesh.add_triangle(0, 1, 2);
         mesh.add_triangle(0, 2, 3);
         shapes.push(egui::Shape::mesh(mesh));
-        let mark = Rect::from_center_size(pos2(rect.right() - 90.0, rect.center().y), vec2(150.0, 176.0));
+        let mark = Rect::from_center_size(pos2(rect.right() - 78.0, rect.center().y), vec2(148.0, 148.0));
         shapes.extend(super::brand::mark_shapes(mark).into_iter().map(|mut shape| {
             if let egui::Shape::Path(path) = &mut shape {
-                path.fill = path.fill.gamma_multiply(0.14);
+                path.fill = path.fill.gamma_multiply(0.11);
             }
             shape
         }));
-        shapes.push(egui::Shape::rect_filled(Rect::from_min_size(rect.left_top(), vec2(3.0, rect.height())), 0.0, c::ACCENT));
+        // Dual top edge accent (cyan left half, coral right half) + subtle border.
+        let half = rect.width() * 0.5;
+        shapes.push(egui::Shape::rect_filled(Rect::from_min_size(rect.left_top(), vec2(half, 3.0)), 0.0, c::ACCENT));
+        shapes.push(egui::Shape::rect_filled(Rect::from_min_size(pos2(rect.left() + half, rect.top()), vec2(half, 3.0)), 0.0, c::CTA));
+        shapes.push(egui::Shape::rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, c::CARD_LINE), StrokeKind::Inside));
         ui.painter().set(back, egui::Shape::Vec(shapes));
         ui.add_space(8.0);
     }
 
-    /// The PC's facts, a line of them each behind a dot.
-    fn facts(&mut self, ui: &mut egui::Ui) {
-        let mut facts: Vec<(Color32, String)> = Vec::new();
-        if let Some(hw) = &self.hw {
-            facts.push((c::GOOD, format!("{}  \u{00B7}  {:.0} GB", hw.gpu, hw.vram_gb)));
-            facts.push((c::GOOD, format!("{:.0} GB RAM", hw.ram_gb)));
-            facts.push((c::SUB, format!("{}x{}  {} Hz", hw.screen_w, hw.screen_h, hw.hz)));
-            if let Some(d) = &hw.driver {
-                let old = d.age_days() > system::DRIVER_OLD_DAYS;
-                facts.push((if old { c::WARN } else { c::GOOD }, format!("{} {}", self.t("hero_driver"), d.month_year())));
+    /// Three-column live hardware and active pipeline telemetry strip inside the hero.
+    fn telemetry_cards(&self, ui: &mut egui::Ui) {
+        let gap = 10.0;
+        let card_w = ((ui.available_width() - gap * 2.0) / 3.0).max(160.0);
+
+        let (gpu_primary, gpu_secondary, gpu_dot) = match &self.hw {
+            Some(hw) => {
+                let prim = format!("{}  \u{00B7}  {:.0} GB", hw.gpu, hw.vram_gb);
+                let (drv, dot) = match &hw.driver {
+                    Some(d) => {
+                        let old = d.age_days() > system::DRIVER_OLD_DAYS;
+                        (format!("{} {}", self.t("hero_driver"), d.month_year()), if old { c::WARN } else { c::GOOD })
+                    }
+                    None => (self.t("st_gpu").to_owned(), c::GOOD),
+                };
+                let rebar = if hw.rebar == Some(true) { "  \u{00B7}  ReBAR" } else { "" };
+                (prim, format!("{drv}{rebar}"), dot)
             }
-        }
-        facts.push((c::SUB, self.label_of("console", self.s.get("console"))));
-        // One wrapping line: each fact a coloured dot and its words, kept together.
-        let mut job = egui::text::LayoutJob::default();
-        job.wrap.max_width = ui.available_width();
-        for (n, (dot, f)) in facts.iter().enumerate() {
-            let gap = if n == 0 { "" } else { "      " };
-            job.append(&format!("{gap}\u{25CF} "), 0.0, egui::TextFormat { font_id: small(), color: *dot, ..Default::default() });
-            job.append(&f.replace(' ', "\u{00A0}"), 0.0, egui::TextFormat { font_id: small(), color: c::SUB, ..Default::default() });
-        }
-        ui.label(job);
-        ui.add_space(10.0);
+            None => (self.t("reco_wait").to_owned(), String::new(), c::SUB),
+        };
+
+        let (sys_primary, sys_secondary) = match &self.hw {
+            Some(hw) => (
+                format!("{:.0} GB RAM  \u{00B7}  {}×{} {} Hz", hw.ram_gb, hw.screen_w, hw.screen_h, hw.hz),
+                self.label_of("console", self.s.get("console")),
+            ),
+            None => (self.label_of("console", self.s.get("console")), String::new()),
+        };
+
+        let res_label = match self.s.get("resolution") {
+            "default" | "" => self.t("v_res_default").to_owned(),
+            "monitor" => system::monitor_resolution(self.s.get("monitor")).unwrap_or_else(|| "Monitor".to_owned()),
+            other => other.replace('x', "×"),
+        };
+        let fg_label = self.label_of("frame_generation", self.s.get("frame_generation"));
+        let cap_label = match play::output_fps(self.s.get("output_fps")) {
+            Some(cap) => format!("Cap {cap} FPS"),
+            None => self.t("v_out_fps_off").to_owned(),
+        };
+        let pipe_primary = format!("{res_label}  \u{00B7}  {fg_label}");
+        let pipe_secondary = format!("{}  \u{00B7}  {cap_label}", self.label_of("upscaler", self.s.get("upscaler")));
+
+        let cards = [
+            (self.t("vf_card_gpu"), gpu_primary, gpu_secondary, gpu_dot),
+            (self.t("vf_card_sys"), sys_primary, sys_secondary, c::ACCENT),
+            (self.t("vf_card_pipe"), pipe_primary, pipe_secondary, c::CTA),
+        ];
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (heading, primary, secondary, dot) in cards {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(0x0B, 0x13, 0x1E, 215))
+                    .stroke(Stroke::new(1.0, c::CARD_LINE))
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(card_w - 24.0);
+                        ui.set_min_height(46.0);
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
+                            ui.painter().circle_filled(r.center(), 3.5, dot);
+                            ui.label(RichText::new(heading.to_uppercase()).font(FontId::new(pt(8.0), egui::FontFamily::Name("cond".into()))).color(c::SUB));
+                        });
+                        ui.add_space(2.0);
+                        ui.add(egui::Label::new(RichText::new(primary).font(strong()).color(c::TEXT)).truncate());
+                        if !secondary.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(secondary).font(small()).color(c::SUB)).truncate());
+                        }
+                    });
+            }
+        });
     }
 
     pub(super) fn page_graphics(&mut self, ui: &mut egui::Ui) {

@@ -1629,9 +1629,29 @@ pub(crate) fn held_texture(address: usize) -> Option<Held> {
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
-/// texture leaves the table before it is freed.
-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// texture leaves the table before it is freed. Uses `RwLock` + atomic min/max
+/// range bounds so 8 recording threads never serialize on out-of-range reads.
+static TARGETS_AT: std::sync::RwLock<std::collections::BTreeMap<u64, usize>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
+static TARGETS_BOUNDS: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(u64::MAX),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+#[inline]
+fn note_targets_bound(addr: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    TARGETS_BOUNDS[0].fetch_min(addr, Relaxed);
+    TARGETS_BOUNDS[1].fetch_max(addr, Relaxed);
+}
+
+#[inline]
+fn targets_may_hold(addr: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let lo = TARGETS_BOUNDS[0].load(Relaxed);
+    let hi = TARGETS_BOUNDS[1].load(Relaxed);
+    addr >= lo && addr <= hi
+}
 
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
@@ -1663,9 +1683,13 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one_texture(&r.desc) {
         return None;
     }
-    // Under the table's lock: a texture leaves it before it is freed.
-    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let other = *targets.get(&(r.data() as u64))? as This;
+    let addr = r.data() as u64;
+    if !targets_may_hold(addr) {
+        return None;
+    }
+    // Under the table's read lock: a texture leaves it before it is freed.
+    let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
+    let other = *targets.get(&addr)? as This;
     same_shape(&resource(other).desc, &r.desc).then_some(other)
 }
 
@@ -1718,11 +1742,14 @@ pub(crate) fn cast_at(
     desc: &[u32; 14],
     format: u32,
 ) -> Option<Result<(This, std::sync::Arc<HostTexture>), Left>> {
+    if !targets_may_hold(address) {
+        return None;
+    }
     // SAFETY: 56 bytes in the description's layout.
     let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let written = {
-        // Under the table's lock: a texture leaves it before it is freed.
-        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        // Under the table's read lock: a texture leaves it before it is freed.
+        let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
         let written = *targets.get(&address)? as This;
         let w = &resource(written).desc;
         if !crate::formatviews::pair(w.format, format) {
@@ -2784,11 +2811,13 @@ fn hand_out_resource(
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         textures().insert(at);
         if !fills(&desc) {
+            let addr = resource.data() as u64;
             TARGETS_AT
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(resource.data() as u64, at);
-            object_changed(resource.data() as u64);
+                .insert(addr, at);
+            note_targets_bound(addr);
+            object_changed(addr);
         }
     }
     // A buffer at a piece's address (`crate::pieces`) is no title buffer:
@@ -2845,7 +2874,7 @@ impl Drop for Resource {
             textures().remove(&(std::ptr::from_ref::<Resource>(self) as usize));
             crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());
             if !fills(&self.desc) {
-                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+                let mut targets = TARGETS_AT.write().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
                     targets.remove(&at);
@@ -2858,7 +2887,7 @@ impl Drop for Resource {
                 && self.desc.dimension != BUFFER
                 && !self.host.placed.load(std::sync::atomic::Ordering::Relaxed)
             {
-                let mut addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+                let mut addressed = ADDRESSED.write().unwrap_or_else(|e| e.into_inner());
                 if let Some(objects) = addressed.get_mut(&(at as u64)) {
                     let this = std::ptr::from_ref::<Resource>(self) as usize;
                     objects.retain(|&o| o != this);
@@ -3187,7 +3216,8 @@ pub(crate) extern "system" fn create_at_address(
     if made == S_OK && !this.is_null() && desc.dimension != BUFFER {
         // SAFETY: on success the title's out pointer holds the resource.
         let object = unsafe { out.read() } as usize;
-        ADDRESSED.lock().unwrap_or_else(|e| e.into_inner()).entry(address).or_default().push(object);
+        ADDRESSED.write().unwrap_or_else(|e| e.into_inner()).entry(address).or_default().push(object);
+        note_addressed_bound(address);
         object_changed(address);
         evented_from_creation(object as This, Creation::Address);
     }
@@ -3249,9 +3279,28 @@ fn at_handle(
 
 /// Texture objects the title created at an address of its own
 /// ([`create_at_address`]), by address while they live. A texture leaves
-/// the table before it is freed.
-static ADDRESSED: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// the table before it is freed. Uses `RwLock` + atomic min/max range bounds.
+static ADDRESSED: std::sync::RwLock<std::collections::BTreeMap<u64, Vec<usize>>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
+static ADDRESSED_BOUNDS: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(u64::MAX),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+#[inline]
+fn note_addressed_bound(addr: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    ADDRESSED_BOUNDS[0].fetch_min(addr, Relaxed);
+    ADDRESSED_BOUNDS[1].fetch_max(addr, Relaxed);
+}
+
+#[inline]
+fn addressed_may_hold(addr: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let lo = ADDRESSED_BOUNDS[0].load(Relaxed);
+    let hi = ADDRESSED_BOUNDS[1].load(Relaxed);
+    addr >= lo && addr <= hi
+}
 
 /// A title texture whose memory starts at an address ([`textures_at`]).
 pub(crate) struct AtAddress {
@@ -3285,10 +3334,11 @@ pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
         .map(|(_, &r)| r)
         .collect();
     let mut found: Vec<AtAddress> = placed.into_iter().map(|r| at(r as This, true)).collect();
-    // Under the table's lock: a texture leaves it before it is freed.
-    let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
-    found.extend(addressed.get(&address).into_iter().flatten().map(|&r| at(r as This, false)));
-    drop(addressed);
+    if addressed_may_hold(address) {
+        // Under the table's read lock: a texture leaves it before it is freed.
+        let addressed = ADDRESSED.read().unwrap_or_else(|e| e.into_inner());
+        found.extend(addressed.get(&address).into_iter().flatten().map(|&r| at(r as This, false)));
+    }
     found.retain(|t| fills(&t.desc));
     found
 }
@@ -3299,11 +3349,16 @@ pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
 /// of such memory shows that object's contents, whose events are the
 /// object's (`crate::texevents`).
 pub(crate) fn object_at(address: u64) -> Option<ObjectAt> {
-    if TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&address) {
+    if targets_may_hold(address)
+        && TARGETS_AT.read().unwrap_or_else(|e| e.into_inner()).contains_key(&address)
+    {
         return Some(ObjectAt::HostWritten);
     }
+    if !addressed_may_hold(address) {
+        return None;
+    }
     ADDRESSED
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .contains_key(&address)
         .then_some(ObjectAt::Created)
@@ -3364,7 +3419,7 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
         }
     }
     {
-        let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+        let addressed = ADDRESSED.read().unwrap_or_else(|e| e.into_inner());
         for &o in addressed.get(&address).into_iter().flatten().filter(|&&o| Some(o as This) != viewed) {
             let _ = write!(out, "; object {}", one(o as This));
         }
@@ -3680,9 +3735,9 @@ fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
         .store(true, std::sync::atomic::Ordering::Relaxed);
     // Views placed at the memory of the title's own object there show what
     // that object's events put there: so does this texture's host copy.
-    if fills(&d) {
+    if fills(&d) && addressed_may_hold(address) {
         let covered = ADDRESSED
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&address)
             .into_iter()

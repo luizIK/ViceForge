@@ -1947,8 +1947,14 @@ fn compaction_asked(variable: Option<&str>, rdna4: bool) -> bool {
 static PREBUILT_COMPACTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// The most prebuilt structures compacted ahead of one top-level build, so that a burst of
-/// rehydrates (a drawable streamed in) spreads its copies over a few builds.
+/// rehydrates (a drawable streamed in) spreads its copies over a few builds. On small-VRAM
+/// cards compact twice as fast so uncompacted temporary slabs empty sooner.
 const COMPACT_MOST: usize = 64;
+const COMPACT_MOST_SMALL: usize = 128;
+
+fn compact_most() -> usize {
+    if crate::cardmem::small_card().unwrap_or(false) { COMPACT_MOST_SMALL } else { COMPACT_MOST }
+}
 
 /// A prebuilt structure's compaction, its copy recorded on a list: the range it is read from
 /// and the one it is written to, both kept while the list may run. The structure's record names
@@ -2030,8 +2036,9 @@ impl Drop for Landed {
 fn start_compactions(l: &HostList, sized: Vec<(u64, u64)>) -> Vec<Arc<Compaction>> {
     let mut started = Vec::new();
     for (at, size) in sized {
-        // (outside the map's lock: it may make a slab)
-        let Some(new) = Lease::take(size) else { break };
+        // (outside the map's lock: it may make a slab; use the dedicated compacted slab pool so
+        // permanent compacted BLASes never pin temporary uncompacted slabs in VRAM)
+        let Some(new) = Lease::take_compacted(size) else { break };
         let mut m = map();
         // (looked at again: the map was let go since)
         let Some(s) = m.as_mut().and_then(|m| m.get_mut(&at)).filter(|s| s.compaction_size() == Some(size)) else {
@@ -2067,7 +2074,7 @@ fn compact_prebuilt(l: &crate::host::HostList) {
         .iter()
         .flat_map(|m| m.iter())
         .filter_map(|(&at, s)| s.compaction_size().map(|n| (at, n)))
-        .take(COMPACT_MOST)
+        .take(compact_most())
         .collect();
     if wanted.is_empty() {
         return;
@@ -2155,16 +2162,27 @@ fn said_skipped(hash: &str, why: &str) {
 
 // ---- the prebuilt structures' buffers ----
 
-/// The size of a [`Slab`]. Structures are ranges of it on 256 bytes, so a structure costs its
-/// own bytes and not the 64 KiB a buffer of its own is placed on; one slab is one piece of a heap of
-/// `crate::heaps` (made and released without the kernel's allocation). Not measured: the sizes
-/// of the prebuilt structures alive (the report gives their bytes against the slabs').
-const SLAB: u64 = 4 << 20;
+/// Default slab size on >= 10 GiB cards (4 MiB) and <= 8 GiB cards (2 MiB).
+/// Smaller slabs on 8 GB cards empty and return committed VRAM much sooner when
+/// streamed drawables unload or compact (`CLANCY_RT_SLAB_MB` 1..=8 overrides).
+const SLAB_DEFAULT: u64 = 4 << 20;
+const SLAB_SMALL: u64 = 2 << 20;
 
-/// A structure over this many bytes has a slab of its own, of its size: one over half a slab
-/// would leave the rest of it to smaller ones only (as `crate::pieces` gives a piece over half
-/// a large buffer a buffer of its own).
-const SLAB_OWN: u64 = SLAB / 2;
+fn parse_rt_slab_bytes(env: Option<&str>, small_card: bool) -> u64 {
+    env.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|mb| (1..=8).contains(mb))
+        .map_or(if small_card { SLAB_SMALL } else { SLAB_DEFAULT }, |mb| mb << 20)
+}
+
+fn slab_size() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let small = crate::cardmem::small_card().unwrap_or(false);
+        let bytes = parse_rt_slab_bytes(std::env::var("CLANCY_RT_SLAB_MB").ok().as_deref(), small);
+        tracing::info!(mb = bytes >> 20, small_vram = small, "host ray tracing: prebuilt BLAS slab size (CLANCY_RT_SLAB_MB)");
+        bytes
+    })
+}
 
 /// A buffer of the layer's in the structures' state that prebuilt structures lie in, several to
 /// it, each in a range on 256 bytes (D3D12's alignment of a structure's address) ([`Lease`]).
@@ -2192,10 +2210,15 @@ struct Slabs {
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Slabs {}
 
+/// Temporary / uncompacted prebuilt BLAS slabs.
 static SLABS: Mutex<Slabs> = Mutex::new(Slabs { by_id: BTreeMap::new(), next: 0, leases: 0, leased: 0 });
+/// Dedicated long-lived slabs for compacted prebuilt BLASes so they never interleave with
+/// short-lived uncompacted builds (allowing uncompacted slabs to empty 100% and release VRAM).
+static COMPACT_SLABS: Mutex<Slabs> = Mutex::new(Slabs { by_id: BTreeMap::new(), next: 0, leases: 0, leased: 0 });
 
-fn slabs() -> std::sync::MutexGuard<'static, Slabs> {
-    SLABS.lock().unwrap_or_else(|e| e.into_inner())
+fn slabs(compacted: bool) -> std::sync::MutexGuard<'static, Slabs> {
+    let lock = if compacted { &COMPACT_SLABS } else { &SLABS };
+    lock.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A structure's range of a [`Slab`]: its bytes are free again when its last holder drops it.
@@ -2206,10 +2229,11 @@ fn slabs() -> std::sync::MutexGuard<'static, Slabs> {
 /// top level that named its structure was not read in the title, so the layer does not rest on
 /// it (the positions' copies are held the same way, [`Range`]).
 ///
-/// A slab whose last range is given back leaves [`SLABS`] and its buffer is let go once the
+/// A slab whose last range is given back leaves its pool and its buffer is let go once the
 /// submissions in flight have run (`crate::host::retire`).
 struct Lease {
     slab: u64,
+    compacted: bool,
     at: u64,
     len: u64,
     resource: ID3D12Resource,
@@ -2221,12 +2245,24 @@ struct Lease {
 unsafe impl Send for Lease {}
 
 impl Lease {
-    /// A range for a structure of `size` bytes: in the first slab with room, else in a new one;
-    /// over [`SLAB_OWN`] bytes, a slab of its own. `None` when no buffer could be made (counted).
+    /// A range for an uncompacted (or non-compactable) prebuilt structure of `size` bytes.
     fn take(size: u64) -> Option<Lease> {
+        Self::take_in(size, false)
+    }
+
+    /// A range in the dedicated compacted-BLAS slab pool for a compacted structure of `size` bytes.
+    fn take_compacted(size: u64) -> Option<Lease> {
+        Self::take_in(size, true)
+    }
+
+    /// A range for a structure of `size` bytes: in the first slab with room, else in a new one;
+    /// over half a slab, a slab of its own. `None` when no buffer could be made (counted).
+    fn take_in(size: u64, compacted: bool) -> Option<Lease> {
         let len = size.max(1).next_multiple_of(256);
-        let mut s = slabs();
-        let found = if len > SLAB_OWN {
+        let slab_bytes = slab_size();
+        let slab_own = slab_bytes / 2;
+        let mut s = slabs(compacted);
+        let found = if len > slab_own {
             None
         } else {
             s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
@@ -2234,9 +2270,16 @@ impl Lease {
         let (id, at) = match found {
             Some(f) => f,
             None => {
-                let whole = if len > SLAB_OWN { len } else { SLAB };
-                let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", false)?;
-                crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
+                let whole = if len > slab_own { len } else { slab_bytes };
+                let label = if compacted { "ray tracing compacted prebuilt structures" } else { "ray tracing prebuilt structures" };
+                let (resource, _) = structure_buffer(whole, label, false)?;
+                crate::host::name(&resource, || {
+                    if compacted {
+                        "host ray tracing: compacted prebuilt structures".into()
+                    } else {
+                        "host ray tracing: prebuilt structures".into()
+                    }
+                });
                 // SAFETY: a live buffer.
                 let gpu = unsafe { resource.GetGPUVirtualAddress() };
                 let mut free = Runs::new(whole);
@@ -2253,14 +2296,14 @@ impl Lease {
         let (resource, gpu) = (b.resource.clone(), b.gpu + at);
         s.leases += 1;
         s.leased += len;
-        Some(Lease { slab: id, at, len, resource, gpu })
+        Some(Lease { slab: id, compacted, at, len, resource, gpu })
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
         let emptied = {
-            let mut s = slabs();
+            let mut s = slabs(self.compacted);
             s.leases -= 1;
             s.leased -= self.len;
             match s.by_id.get_mut(&self.slab) {
@@ -2284,9 +2327,17 @@ impl Drop for Lease {
 /// The slabs now: (leases, their bytes, slabs, their bytes, slabs of one structure each).
 #[cfg(feature = "diagnostics")]
 fn slab_counts() -> (u64, u64, usize, u64, usize) {
-    let s = slabs();
-    let own = s.by_id.values().filter(|b| b.len != SLAB).count();
-    (s.leases, s.leased, s.by_id.len(), s.by_id.values().map(|b| b.len).sum(), own)
+    let slab_bytes = slab_size();
+    let mut out = (0u64, 0u64, 0usize, 0u64, 0usize);
+    for compacted in [false, true] {
+        let s = slabs(compacted);
+        out.0 += s.leases;
+        out.1 += s.leased;
+        out.2 += s.by_id.len();
+        out.3 += s.by_id.values().map(|b| b.len).sum::<u64>();
+        out.4 += s.by_id.values().filter(|b| b.len != slab_bytes).count();
+    }
+    out
 }
 
 // ---- the title's structure memory ----
@@ -2568,7 +2619,8 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, O
 pub(crate) fn window_opened(base: u64, len: u64) {
     let meets = |gpu: u64, width: u64| gpu < base + len && base < gpu + width;
     let blocks = blocks().by_gpu.iter().filter(|(g, b)| meets(**g, b.width)).count();
-    let slabs = slabs().by_id.values().filter(|b| meets(b.gpu, b.len)).count();
+    let slabs = slabs(false).by_id.values().filter(|b| meets(b.gpu, b.len)).count()
+        + slabs(true).by_id.values().filter(|b| meets(b.gpu, b.len)).count();
     let n = (blocks + slabs) as u64;
     if n > 0 {
         MET_AT_OPEN.fetch_add(n, Ordering::Relaxed);

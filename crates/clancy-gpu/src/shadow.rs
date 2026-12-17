@@ -154,6 +154,10 @@ pub(crate) struct Shadow {
     /// out in while this lives (`crate::poolheap::PoolToken`). After `buffer`, so it goes
     /// after it; never for a copy in a heap shared with other copies (`crate::ownedslab`).
     pool_token: Option<crate::poolheap::PoolToken>,
+    /// Of a buffer-object copy spilled to CPU-mapped L0 system memory
+    /// (`CLANCY_BUFOBJ_L0_SPILL`): its rounded byte size counted in
+    /// [`UPLOAD_L0_SPILL`], or 0 when not spilled.
+    l0_spill_bytes: u64,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -269,8 +273,26 @@ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 
 /// the first room's walls were drawn in every run.
 const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
-/// counted: a copy shaders write takes its size twice).
+/// counted: a copy shaders write takes its size twice): 1024 MiB on >= 10 GiB
+/// cards, 256 MiB on <= 8 GiB cards (`CLANCY_CARD_COPIES_MB` overrides).
 const CARD_MOST: u64 = 1024 << 20;
+const CARD_MOST_SMALL: u64 = 256 << 20;
+
+fn parse_card_most(env: Option<&str>, small_card: bool) -> u64 {
+    env.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|mb| mb.min(4096) << 20)
+        .unwrap_or(if small_card { CARD_MOST_SMALL } else { CARD_MOST })
+}
+
+fn card_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let small = crate::cardmem::small_card().unwrap_or(false);
+        let bytes = parse_card_most(std::env::var("CLANCY_CARD_COPIES_MB").ok().as_deref(), small);
+        tracing::info!(mb = bytes >> 20, small_vram = small, "perf: card-side title-memory copy cap (CLANCY_CARD_COPIES_MB)");
+        bytes
+    })
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -308,8 +330,8 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
-    if size < least || size >= 1 << 30 {
+    let (least, most) = (CARD_LEAST, card_most());
+    if most == 0 || size < least || size >= 1 << 30 {
         return None;
     }
     let host = host()?;
@@ -467,13 +489,59 @@ fn upload_mapped() -> bool {
     crate::perf_flags::bufobj_mapped()
 }
 
-/// The most bytes of copies made by [`upload_mapped_for`] alive at once;
-/// past it copies are made as before.
+/// The most bytes of copies made by [`upload_mapped_for`] alive at once on
+/// cards with >= 10 GiB VRAM; past it copies spill to L0 or are made as before.
 const UPLOAD_MAPPED_MOST: u64 = 1024 << 20;
+/// Cap for <= 8 GiB cards (384 MiB): hot buffer objects and taken buffers stay
+/// in direct ReBAR VRAM with zero copy-queue staging, while cold buffer-object
+/// overflow spills to CPU-mapped L0 system memory (`CLANCY_BUFOBJ_L0_SPILL`).
+const UPLOAD_MAPPED_MOST_SMALL: u64 = 384 << 20;
+
+fn parse_upload_mapped_most(env: Option<&str>, small_card: bool) -> u64 {
+    if let Some(mb) = env.and_then(|v| v.trim().parse::<u64>().ok()) {
+        return mb.min(4096) << 20;
+    }
+    if small_card { UPLOAD_MAPPED_MOST_SMALL } else { UPLOAD_MAPPED_MOST }
+}
+
+fn upload_mapped_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let small = crate::cardmem::small_card().unwrap_or(false);
+        let bytes = parse_upload_mapped_most(std::env::var("CLANCY_BUFOBJ_MAPPED_MB").ok().as_deref(), small);
+        tracing::info!(
+            mb = bytes >> 20,
+            small_vram = small,
+            "perf: CPU-mapped buffer-object VRAM cap (CLANCY_BUFOBJ_MAPPED_MB)"
+        );
+        bytes
+    })
+}
 
 /// Copies made by [`upload_mapped_for`]: bytes alive (on 64 KiB), copies
 /// made, copies made as before for room or for want of such memory.
 pub(crate) static UPLOAD_MAPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Buffer-object copies spilled to CPU-mapped L0 system memory
+/// (`CLANCY_BUFOBJ_L0_SPILL`) once [`UPLOAD_MAPPED`] reaches its VRAM cap:
+/// `[bytes alive, copies made]`.
+pub(crate) static UPLOAD_L0_SPILL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether buffer-object copies (`Shadow::uploaded_copy`) spill to CPU-mapped
+/// L0 system memory (`Host::shared_buffer`) instead of allocating more VRAM
+/// once `CLANCY_BUFOBJ_MAPPED_MB` is full. Defaults to on on small-VRAM cards.
+fn bufobj_l0_spill() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("CLANCY_BUFOBJ_L0_SPILL").ok().as_deref().map(str::trim) {
+            Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
+            Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => true,
+            _ => crate::cardmem::small_card().unwrap_or(false),
+        };
+        tracing::info!(on, "perf: buffer-object L0 spill (CLANCY_BUFOBJ_L0_SPILL)");
+        on
+    })
+}
 
 /// The card memory a committed copy of `size` bytes (on 64 KiB) takes, as
 /// counted against [`UPLOAD_MAPPED_MOST`]: at least an AMD driver's
@@ -529,14 +597,22 @@ fn upload_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, u64)> {
 }
 
 /// `bytes` more of [`upload_mapped_for`]'s copies counted alive, if they
-/// stay under [`UPLOAD_MAPPED_MOST`] and the card has room by the layer's
-/// budget; nothing counted where not.
-fn upload_mapped_reserve(bytes: u64) -> bool {
-    if UPLOAD_MAPPED[0].fetch_add(bytes, Ordering::Relaxed) + bytes > UPLOAD_MAPPED_MOST || !crate::cardmem::may_place(bytes) {
-        UPLOAD_MAPPED[0].fetch_sub(bytes, Ordering::Relaxed);
+/// stay under `limit`; nothing counted where not.
+///
+/// Gating this on `cardmem::may_place` (80% of budget) capped mapped copies at
+/// ~100 MB on 8 GB cards and pushed tens of thousands of buffers onto copy-queue
+/// staging while still allocating the same VRAM on fallback.
+fn upload_mapped_reserve_in(alive: &AtomicU64, bytes: u64, limit: u64) -> bool {
+    let prev = alive.fetch_add(bytes, Ordering::Relaxed);
+    if prev.saturating_add(bytes) > limit {
+        alive.fetch_sub(bytes, Ordering::Relaxed);
         return false;
     }
     true
+}
+
+fn upload_mapped_reserve(bytes: u64) -> bool {
+    upload_mapped_reserve_in(&UPLOAD_MAPPED[0], bytes, upload_mapped_most())
 }
 
 /// The copies in the card's memory whose CPU side changed since they were
@@ -1641,6 +1717,9 @@ impl Drop for Shadow {
         if self.written_counted != 0 {
             UPLOAD_MAPPED[0].fetch_sub(self.written_counted, Ordering::Relaxed);
         }
+        if self.l0_spill_bytes != 0 {
+            UPLOAD_L0_SPILL[0].fetch_sub(self.l0_spill_bytes, Ordering::Relaxed);
+        }
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
             UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
@@ -1872,10 +1951,12 @@ pub(crate) fn memory_line() {
     if upload_mapped() {
         tracing::info!(
             "  buffer objects' and taken buffers' copies written by the CPU in the card's memory (CLANCY_BUFOBJ_MAPPED): \
-             {} MB alive, {} made so far, {} made as before (room or no such memory)",
+             {} MB alive, {} made so far, {} made as before (L0 spill: {} MB alive, {} made)",
             UPLOAD_MAPPED[0].load(Ordering::Relaxed) >> 20,
             UPLOAD_MAPPED[1].load(Ordering::Relaxed),
             UPLOAD_MAPPED[2].load(Ordering::Relaxed),
+            UPLOAD_L0_SPILL[0].load(Ordering::Relaxed) >> 20,
+            UPLOAD_L0_SPILL[1].load(Ordering::Relaxed),
         );
     }
     tracing::info!(
@@ -2181,6 +2262,7 @@ impl Shadow {
             written_in: 0,
             written_counted: 0,
             pool_token: None,
+            l0_spill_bytes: 0,
         }
     }
 
@@ -2463,10 +2545,18 @@ impl Shadow {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
         // In card memory the CPU maps where asked (`CLANCY_BUFOBJ_MAPPED`).
+        // Once the VRAM cap is full on small cards (`CLANCY_BUFOBJ_L0_SPILL`),
+        // spill buffer objects to CPU-mapped L0 system memory (`shared_buffer`)
+        // so they stay zero-staging without pushing VRAM past WDDM budget.
         let mapped = upload_mapped_for(size);
-        let buffer = match &mapped {
-            Some((buffer, ..)) => buffer.clone(),
-            None => crate::copyheaps::buffer(size, |heap, offset| host()?.uav_buffer_from(heap, offset, size))
+        let l0_spill = if mapped.is_none() && bufobj_l0_spill() {
+            host()?.shared_buffer(crate::hostmem::Pool::Copies, size)
+        } else {
+            None
+        };
+        let buffer = match (&mapped, &l0_spill) {
+            (Some((buffer, ..)), _) | (None, Some((buffer, _))) => buffer.clone(),
+            (None, None) => crate::copyheaps::buffer(size, |heap, offset| host()?.uav_buffer_from(heap, offset, size))
                 .or_else(|| host()?.uav_buffer(crate::hostmem::Pool::Copies, size))?,
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
@@ -2479,6 +2569,11 @@ impl Shadow {
         if let Some((_, data, counted)) = mapped {
             shadow.written_in = data as usize;
             shadow.written_counted = counted;
+        } else if let Some((_, data)) = l0_spill {
+            shadow.written_in = data as usize;
+            shadow.l0_spill_bytes = size;
+            UPLOAD_L0_SPILL[0].fetch_add(size, Ordering::Relaxed);
+            UPLOAD_L0_SPILL[1].fetch_add(1, Ordering::Relaxed);
         }
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);

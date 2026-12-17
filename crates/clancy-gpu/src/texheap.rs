@@ -78,24 +78,24 @@ unsafe extern "C" {
     ) -> HRESULT;
 }
 
-/// The size of a heap of the pools' by default: 32 MB, half the allocator's
-/// own default (a drive through the world: 36% of the heaps' space free
-/// with 64 MB, 24% with 32 MB; mv2, mv4).
+/// The size of a heap of the pools' by default: 32 MB on >= 10 GiB cards,
+/// 16 MB on <= 8 GiB cards (with `CLANCY_TEXHEAP_SIZED=1`, 16 MB gives 4 MB
+/// heaps for 4 KiB textures, 8 MB for <= 4 MB textures and 16 MB for > 4 MB).
 const BLOCK_DEFAULT: u64 = 32 << 20;
+const BLOCK_SMALL: u64 = 16 << 20;
 
 /// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps. `CLANCY_TEXHEAP_MB=<MB>` (16 to 256, a power of two), else
-/// [`BLOCK_DEFAULT`]. A heap goes back only once every texture in it is
-/// gone: textures streamed out leave free space in heaps that a texture
-/// still in use holds (a drive through the world: 1 GB free in them).
+/// such heaps. `CLANCY_TEXHEAP_MB=<MB>` (8 to 256, a power of two), else
+/// [`BLOCK_SMALL`] on small-VRAM cards or [`BLOCK_DEFAULT`] on >= 10 GiB cards.
 pub(crate) fn block() -> u64 {
     static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
+        let fallback = if crate::cardmem::small_card().unwrap_or(false) { BLOCK_SMALL } else { BLOCK_DEFAULT };
         std::env::var("CLANCY_TEXHEAP_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|mb| (16..=256).contains(mb) && mb.is_power_of_two())
-            .map_or(BLOCK_DEFAULT, |mb| mb << 20)
+            .filter(|mb| (8..=256).contains(mb) && mb.is_power_of_two())
+            .map_or(fallback, |mb| mb << 20)
     })
 }
 

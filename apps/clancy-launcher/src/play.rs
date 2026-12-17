@@ -340,7 +340,7 @@ pub fn controls_choices(s: &Settings) -> Values {
 
 /// [`WRITTEN`]'s text for the values of a Play.
 fn written_text(file: &Values, menu: &Values, controls: &Values) -> String {
-    let mut out = String::from("; What the Clancy launcher last wrote to settings.ini, menu_style.ini and controls.ini (it writes a\r\n; value again only when its pages change it, so that a change made in F10 stays).\r\n");
+    let mut out = String::from("; What the ViceForge launcher last wrote to settings.ini, menu_style.ini and controls.ini (it writes a\r\n; value again only when its pages change it, so that a change made in F10 stays).\r\n");
     for (name, values) in [("settings", file), ("menu", menu), ("controls", controls)] {
         for (k, v) in values {
             out.push_str(&format!("{name}.{k} = {v}\r\n"));
@@ -631,6 +631,16 @@ pub fn frame_rate(value: &str) -> u32 {
     value.trim().parse::<u32>().ok().filter(|r| RATE_RANGE.contains(r)).unwrap_or(60)
 }
 
+/// The final output FPS cap (after Frame Generation) a settings value asks for (`CLANCY_OUTPUT_FPS`),
+/// within [`RATE_RANGE`]; `None` for `"off"` or anything outside range.
+pub fn output_fps(value: &str) -> Option<u32> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    trimmed.parse::<u32>().ok().filter(|r| RATE_RANGE.contains(r))
+}
+
 /// `values` set in the ini file at `path`, every other line kept: the last line of a key
 /// replaced (case ignored), a key with none appended. UTF-8 with no byte-order mark. A file
 /// that would not change is not written (one made read-only by hand stays as it is).
@@ -786,6 +796,10 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     let rate = frame_rate(s.get("frame_rate"));
     if !RATE_STEPS.contains(&rate) {
         set(&mut e, "CLANCY_FRAME_RATE", rate.to_string());
+    }
+    // Optional final output FPS cap after Frame Generation (MVFG / XeSS / FSR / DLSS).
+    if let Some(cap) = output_fps(s.get("output_fps")) {
+        set(&mut e, "CLANCY_OUTPUT_FPS", cap.to_string());
     }
     // Nintendo and other pads through SDL3 (its own folder, so that it is read only when asked
     // for: with it the DualSense's trigger effects and light bar are not sent).
@@ -968,13 +982,17 @@ fn launch(s: &Settings, layer: &Layer, preload: bool) -> anyhow::Result<(Vec<Str
             std::fs::write(&kept, written_text(&file, &menu, &controls))?;
         }
     }
-    let mut env = environment(s, layer, id.is_some(), &crate::paths::stamp_now());
+    let stamp = crate::paths::stamp_now();
+    let mut env = environment(s, layer, id.is_some(), &stamp);
     if preload {
         env.retain(|(k, _)| k != "CLANCY_PRELOAD");
         env.push(("CLANCY_PRELOAD".to_owned(), "1".to_owned()));
     }
     let logs = layer.home.join("logs");
     let name = if preload { "prepare" } else { "play" };
+    if !preload {
+        rotate_session_logs(&logs, name, &stamp);
+    }
     let err = std::fs::File::create(logs.join(format!("{name}.log")))?;
     let out = std::fs::File::create(logs.join(format!("{name}-out.log")))?;
     let mut cmd = std::process::Command::new(&layer.exe);
@@ -990,6 +1008,46 @@ fn launch(s: &Settings, layer: &Layer, preload: bool) -> anyhow::Result<(Vec<Str
     }
     let child = cmd.spawn()?;
     Ok((unwritten, child))
+}
+
+/// Archives the previous session's `play.log` and `play-out.log` into `logs/history/` before a new launch truncates
+/// them, keeping at most the last 10 archived sessions so a short run never destroys a long gameplay session's log.
+fn rotate_session_logs(logs: &Path, name: &str, stamp: &str) {
+    const KEEP_SESSIONS: usize = 10;
+    let main_log = logs.join(format!("{name}.log"));
+    let has_main = std::fs::metadata(&main_log).is_ok_and(|m| m.len() > 0);
+    if !has_main {
+        return;
+    }
+    let history = logs.join("history");
+    if std::fs::create_dir_all(&history).is_err() {
+        return;
+    }
+    let dest_main = history.join(format!("{name}-{stamp}.log"));
+    let _ = std::fs::rename(&main_log, &dest_main);
+    let out_log = logs.join(format!("{name}-out.log"));
+    if std::fs::metadata(&out_log).is_ok_and(|m| m.len() > 0) {
+        let _ = std::fs::rename(&out_log, history.join(format!("{name}-{stamp}-out.log")));
+    }
+    // Prune oldest archived sessions beyond KEEP_SESSIONS.
+    let prefix = format!("{name}-");
+    let Ok(rd) = std::fs::read_dir(&history) else { return };
+    let mut main_logs: Vec<String> = rd
+        .flatten()
+        .filter_map(|e| {
+            let s = e.file_name().to_str()?.to_owned();
+            (s.starts_with(&prefix) && s.ends_with(".log") && !s.ends_with("-out.log")).then_some(s)
+        })
+        .collect();
+    main_logs.sort();
+    if main_logs.len() > KEEP_SESSIONS {
+        for old in &main_logs[..main_logs.len() - KEEP_SESSIONS] {
+            let _ = std::fs::remove_file(history.join(old));
+            if let Some(stem) = old.strip_suffix(".log") {
+                let _ = std::fs::remove_file(history.join(format!("{stem}-out.log")));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1545,6 +1603,56 @@ mod tests {
             Some("9NBLGGH4R2V6,9P1234567890")
         );
 
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn output_fps_limit_is_asked_for_only_when_set() {
+        let d = scratch("outfps");
+        let layer = layer_in(&d, false, false);
+        let mut s = Settings::default();
+        let get = |s: &Settings| {
+            environment(s, &layer, true, "20260101-000000")
+                .into_iter()
+                .find(|(n, _)| n == "CLANCY_OUTPUT_FPS")
+                .map(|(_, v)| v)
+        };
+        assert_eq!(get(&s), None);
+        s.set("output_fps", "30");
+        assert_eq!(get(&s).as_deref(), Some("30"));
+        s.set("output_fps", "10");
+        assert_eq!(get(&s), None);
+        s.set("output_fps", "120");
+        assert_eq!(get(&s).as_deref(), Some("120"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn session_logs_are_archived_before_next_launch() {
+        let d = scratch("logrot");
+        let logs = d.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        // Empty log is not archived.
+        std::fs::write(logs.join("play.log"), "").unwrap();
+        rotate_session_logs(&logs, "play", "20261215-100000");
+        assert!(!logs.join("history").exists());
+
+        // Non-empty logs are moved into history and pruned to the last 10 sessions.
+        for i in 0..12u32 {
+            let stamp = format!("20261215-10{:02}00", i);
+            std::fs::write(logs.join("play.log"), format!("session {i}")).unwrap();
+            std::fs::write(logs.join("play-out.log"), format!("out {i}")).unwrap();
+            rotate_session_logs(&logs, "play", &stamp);
+            assert!(!logs.join("play.log").exists());
+            assert!(!logs.join("play-out.log").exists());
+        }
+        let history = logs.join("history");
+        assert!(!history.join("play-20261215-100000.log").exists());
+        assert!(!history.join("play-20261215-100100.log").exists());
+        assert!(!history.join("play-20261215-100100-out.log").exists());
+        assert_eq!(std::fs::read_to_string(history.join("play-20261215-100200.log")).unwrap(), "session 2");
+        assert_eq!(std::fs::read_to_string(history.join("play-20261215-101100.log")).unwrap(), "session 11");
+        assert_eq!(std::fs::read_to_string(history.join("play-20261215-101100-out.log")).unwrap(), "out 11");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

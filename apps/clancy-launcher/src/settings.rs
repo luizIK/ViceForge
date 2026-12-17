@@ -29,6 +29,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("resolution", "default"),
     ("screen_size", "on"),
     ("frame_rate", "60"),
+    ("output_fps", "off"),
     ("vsync", "off"),
     ("even_pacing", "off"),
     ("hdr", "off"),
@@ -84,7 +85,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("last_tab", "game"),
     ("nv_heap", "ask"),
     ("nv_heap_crash", "0"),
-    ("update_check", "on"),
+    ("update_check", "off"),
     ("update_tests", "off"),
     ("saves_import", "ask"),
     ("crash_seen", "0"),
@@ -172,7 +173,7 @@ impl Settings {
     }
 
     pub fn text(&self) -> String {
-        let mut out = String::from("; Clancy launcher settings (written by the Clancy launcher)\r\n");
+        let mut out = String::from("; ViceForge launcher settings (written by the ViceForge launcher)\r\n");
         for (k, v) in &self.values {
             out.push_str(k);
             out.push_str(" = ");
@@ -273,5 +274,14 @@ mod tests {
         assert_eq!(s.get("crash_seen"), "42");
         assert_eq!(s.get("ui_language"), "pt");
         assert_eq!(s.get("game_dir"), "C:\\g");
+    }
+
+    #[test]
+    fn output_fps_and_update_check_defaults_round_trip() {
+        let mut s = Settings::default();
+        assert_eq!(s.get("output_fps"), "off");
+        assert_eq!(s.get("update_check"), "off");
+        s.set("output_fps", "30");
+        assert_eq!(Settings::parse(&s.text()).get("output_fps"), "30");
     }
 }

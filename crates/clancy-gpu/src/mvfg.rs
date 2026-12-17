@@ -65,7 +65,9 @@ const F_SHOW_B: u32 = 4;
 
 /// The rules turned off for comparing, as the shader's flag bits: `CLANCY_MVFG_OFF`, names separated by commas
 /// (nogap, noedge, noshade, nocore, noboth, nofringe), and `mvflip` for vectors that point the other way.
-fn switches() -> u32 {
+/// ViceForge v7: `norefine` (no following of B's own motion in the resolve), `nopersp` (the straight split of the
+/// screen path, as before v7) and `nov6` (ViceForge v5's shading rules instead of v6's).
+pub(crate) fn switches() -> u32 {
     static FLAGS: OnceLock<u32> = OnceLock::new();
     *FLAGS.get_or_init(|| {
         let Ok(list) = std::env::var("CLANCY_MVFG_OFF") else { return 0 };
@@ -78,6 +80,9 @@ fn switches() -> u32 {
                 "nocore" => 64,
                 "noboth" => 128,
                 "mvflip" => 256,
+                "norefine" => 512,
+                "nopersp" => 1024,
+                "nov6" => 2048,
                 "nofringe" => 0x8000_0000,
                 _ => 0,
             };
@@ -671,4 +676,19 @@ pub(crate) fn interface(
         list.ResourceBarrier(std::slice::from_ref(&all_uav));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PASSES, SOURCE};
+
+    #[test]
+    fn all_mvfg_passes_compile_with_d3dcompile() {
+        for pass in 0..PASSES {
+            let source = format!("#define PASS {pass}\n{SOURCE}");
+            let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+                .unwrap_or_else(|e| panic!("MVFG pass {pass} failed to compile: {e}"));
+            assert!(!code.is_empty(), "MVFG pass {pass} produced empty bytecode");
+        }
+    }
 }

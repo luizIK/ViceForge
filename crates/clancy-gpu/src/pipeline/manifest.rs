@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 137] = [
+const RUNTIME_ONLY: [&str; 151] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_OPTION_SCRIPT",
@@ -362,6 +362,24 @@ const RUNTIME_ONLY: [&str; 137] = [
     // Whether the title's watchdog is fed while the card stands still
     // (`crate::stall`): the watchdog, not how a pipeline is made.
     "CLANCY_STALL_FEEDS",
+    // ViceForge's runtime knobs (VRAM, RT slabs, output frame cap): none alters
+    // shader translation or a pipeline's description. The streaming ones are
+    // read by nothing since 4.0 (the pager is Clancy 1.9.8's); listed so a
+    // launcher.ini that still sets them keeps the same identity.
+    "CLANCY_HEAP_MB",
+    "CLANCY_TEXHEAP_MB",
+    "CLANCY_BUFOBJ_MAPPED_MB",
+    "CLANCY_BUFOBJ_L0_SPILL",
+    "CLANCY_CARD_COPIES_MB",
+    "CLANCY_BIND_SPARE_MB",
+    "CLANCY_RT_SLAB_MB",
+    "CLANCY_STREAM_BUDGET_MB",
+    "CLANCY_STREAM_ADAPT_MIN_MB",
+    "CLANCY_STREAM_ADAPT_MAX_MB",
+    "CLANCY_STREAM_CPU_SEPARATE",
+    "CLANCY_STREAM_CPU_CAP_MB",
+    "CLANCY_OUTPUT_FPS",
+    "CLANCY_DRAWN_CAP",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];

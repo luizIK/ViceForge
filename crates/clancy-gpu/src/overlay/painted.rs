@@ -7,7 +7,7 @@
 //! takes its figures four times a second (`perf`) and hands them to a thread of the card's own,
 //! which paints the card and shows it.
 
-mod canvas;
+pub(super) mod canvas;
 mod medium;
 mod paint;
 mod small;
@@ -280,7 +280,7 @@ const RECIPROCALS: [u64; 256] = {
 };
 
 /// Premultiplied RGBA bytes as straight-alpha pixels.
-fn straight(px: &[u8]) -> Vec<[u8; 4]> {
+pub(super) fn straight(px: &[u8]) -> Vec<[u8; 4]> {
     px.chunks_exact(4)
         .map(|p| {
             let a = p[3];

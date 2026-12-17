@@ -56,6 +56,9 @@ const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
 
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The verified build-1.0.2.1 image base for HUD/pause state reads, set even
+/// when direct mouse camera is disabled (`CLANCY_CONTROLS=pad` / `stick`).
+static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// Cached radial-wheel flag refreshed on the 8 ms poll so `look_returned` avoids
 /// walking the HUD table on the camera thread.
@@ -555,16 +558,55 @@ pub fn is_radial_wheel_active() -> bool {
     false
 }
 
+/// Whether the title's in-game pause menu (`pause_menu`) is open and active
+/// (excludes title screen, loading screens, world map, and the F10 overlay).
+pub fn is_pause_menu_active() -> bool {
+    let base = TITLE_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `TITLE_BASE` is set only when the image matches build 1.0.2.1;
+    // the RVAs lie in its mapped `.data`.
+    unsafe {
+        let sys_pause = *((base + SYS_PAUSE) as *const u8) != 0;
+        let has_player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned() != 0;
+        if sys_pause || !has_player {
+            return false;
+        }
+        let pause_hud = hud_table(base)
+            .is_some_and(|(entries, count)| hud_comp_visible(base, entries, count, HUD_PAUSE_MENU));
+        let frontend = *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0;
+        let menu_or_user_pause = *((base + MENU_PAUSE) as *const u8) != 0
+            || *((base + USER_PAUSE) as *const u8) != 0;
+        let active = pause_hud || (frontend && menu_or_user_pause);
+        if active {
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    pause_hud,
+                    frontend,
+                    menu_or_user_pause,
+                    "pause menu: detected open (Quit to Desktop prompt active)"
+                );
+            }
+        }
+        active
+    }
+}
+
 /// Places the look hook when `CLANCY_MOUSE_CAMERA=direct` and the image is
 /// build 1.0.2.1 (its hook's prologue matches).
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
+    let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
+    if found == LOOK_PULL_PROLOGUE {
+        TITLE_BASE.store(base, Ordering::Release);
+    }
     if !*WANTED {
         return;
     }
-    let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
     if found != LOOK_PULL_PROLOGUE {
         tracing::warn!(
             ?found,

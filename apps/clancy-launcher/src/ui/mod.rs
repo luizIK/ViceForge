@@ -1041,6 +1041,9 @@ impl App {
                     .collect()
             }
             "frame_rate" => ["30", "40", "60"].iter().map(|v| ((*v).to_owned(), format!("{v} FPS"))).collect(),
+            "output_fps" => std::iter::once(("off".to_owned(), t("v_out_fps_off")))
+                .chain(["30", "40", "48", "60", "72", "80", "90", "120"].iter().map(|v| ((*v).to_owned(), format!("{v} FPS"))))
+                .collect(),
             "upscaler" => {
                 let mut v = Vec::new();
                 if self.has_nvidia {
@@ -1075,9 +1078,9 @@ impl App {
                 let mut v = vec![
                     ("off".to_owned(), t("v_off_f")),
                     ("fsr 2x".to_owned(), "FSR 2×".to_owned()),
-                    ("mvfg 2x".to_owned(), "MVFG 2×".to_owned()),
-                    ("mvfg 3x".to_owned(), "MVFG 3×".to_owned()),
-                    ("mvfg 4x".to_owned(), "MVFG 4×".to_owned()),
+                    ("mvfg 2x".to_owned(), "MVFG 2× (v7)".to_owned()),
+                    ("mvfg 3x".to_owned(), "MVFG 3× (v7)".to_owned()),
+                    ("mvfg 4x".to_owned(), "MVFG 4× (v7)".to_owned()),
                 ];
                 // On RTX 40 and 50 cards NVIDIA's own frame generation is the recommended one (it
                 // runs on their hardware); Intel XeSS on every other card (1.7.2).
@@ -1093,9 +1096,9 @@ impl App {
                     }
                 }
                 if play::has_xess(self.root.layer.as_ref()) {
-                    // 3x and 4x are Intel's on its own cards only; elsewhere the library gives 2x.
+                    // Intel's signed libxess_fg.dll caps 3x/4x to Intel Arc GPUs; on AMD/NVIDIA
+                    // it clamps to 2x. Only list multipliers the GPU's XeSS library will actually run.
                     let most: &[&str] = if self.has_intel_mfg { &["2", "3", "4"] } else { &["2"] };
-                    // The recommended frame generation but on RTX 40 and 50 cards (the user, 1.7.1-1.7.2).
                     let note = if dlss_first { String::new() } else { format!(" ({})", t("v_recommended")) };
                     for &n in most {
                         v.push((format!("xess {n}x"), format!("Intel XeSS {n}×{note}")));
@@ -1602,17 +1605,12 @@ impl eframe::App for App {
         self.first_frames(&ctx);
         self.poll(&ctx);
         let enter = self.keys(&ctx);
-        let nav_w = {
-            let widest = PAGES.iter().map(|p| ctx.fonts_mut(|f| f.layout_no_wrap(self.t(p.1).to_owned(), head_font(12.5), c::TEXT).size().x)).fold(0.0, f32::max);
-            (12.0 + 44.0 + widest + 24.0).max(224.0)
-        };
-        // The side bar the window's full height (the mark at its top, the pages, the supporters),
-        // then the footer (the status and PLAY) under the page.
-        egui::Panel::left("nav").exact_size(nav_w).resizable(false).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| self.nav(ui));
+        // ViceForge top command header (emblem, version, horizontal pill tabs), bottom launch
+        // dock (status, active preset chips, PLAY), and full-width elevated central deck.
+        egui::Panel::top("topbar").exact_size(64.0).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("footer").exact_size(76.0).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| self.footer(ui, &ctx, 0.0));
-        // The page on a rounded panel of its own, lifted off the window's ground.
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(c::BASE).inner_margin(egui::Margin { left: 0, right: 12, top: 12, bottom: 0 })).show(ui, |ui| {
-            egui::Frame::new().fill(c::PAGE).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin { left: 36, right: 14, top: 26, bottom: 6 }).show(ui, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(c::BASE).inner_margin(egui::Margin { left: 14, right: 14, top: 8, bottom: 0 })).show(ui, |ui| {
+            egui::Frame::new().fill(c::PAGE).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin { left: 32, right: 14, top: 24, bottom: 6 }).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 22, top: 0, bottom: 20 }).show(ui, |ui| {

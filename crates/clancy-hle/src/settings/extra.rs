@@ -608,6 +608,13 @@ pub(super) fn restart() -> bool {
     }
 }
 
+/// Cleanly suspends the title (giving it a chance to flush state) and exits to
+/// the Windows desktop.
+pub(super) fn quit_to_desktop() {
+    println!("settings       menu: quitting to desktop");
+    crate::modules::lifecycle::end_title("F10 menu quit to desktop", Box::new(|| {}));
+}
+
 // ------------------------------------------------------------ shader heap
 
 /// NVIDIA's shader heap for clancy.exe as read at the start: none if it

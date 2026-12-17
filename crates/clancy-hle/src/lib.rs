@@ -68,6 +68,7 @@ pub mod rainrange;
 pub mod namehash;
 pub mod runtime;
 pub mod mapmouse;
+pub mod pausequit;
 pub mod settings;
 pub mod weather;
 pub mod spatial_fallback;

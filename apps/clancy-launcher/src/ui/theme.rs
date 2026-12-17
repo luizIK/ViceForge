@@ -5,35 +5,39 @@ use std::sync::Arc;
 use eframe::egui::{self, CornerRadius, FontFamily, FontId, Stroke, vec2};
 
 pub(super) mod ui_colors {
-    //! The brand kit's palette: charcoal and panel greys, paper for text, muted grey for what
-    //! is secondary, signal red for what acts (deep red pressed).
+    //! ViceForge Midnight Cyan / Electric Coral palette: deep slate-navy surfaces,
+    //! luminous cyan for navigation/controls, and electric coral for primary PLAY actions.
     use eframe::egui::Color32;
-    pub const BASE: Color32 = Color32::from_rgb(0x0B, 0x0B, 0x0C);
-    pub const PAGE: Color32 = Color32::from_rgb(0x15, 0x14, 0x16);
-    pub const CARD: Color32 = Color32::from_rgb(0x17, 0x17, 0x19);
-    pub const CARD_LINE: Color32 = Color32::from_rgb(0x26, 0x26, 0x2A);
-    pub const FIELD: Color32 = Color32::from_rgb(0x20, 0x1F, 0x22);
-    pub const FIELD_HOVER: Color32 = Color32::from_rgb(0x2A, 0x29, 0x2D);
-    pub const FIELD_DOWN: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1F);
-    pub const FIELD_LINE: Color32 = Color32::from_rgb(0x3A, 0x3A, 0x3F);
-    pub const FIELD_OFF: Color32 = Color32::from_rgb(0x1D, 0x1D, 0x20);
-    pub const TEXT: Color32 = Color32::from_rgb(0xE8, 0xE1, 0xD6);
-    pub const SUB: Color32 = Color32::from_rgb(0xA3, 0x9E, 0x97);
-    pub const DIM: Color32 = Color32::from_rgb(0x77, 0x74, 0x77);
-    pub const WHITE: Color32 = Color32::from_rgb(0xFF, 0xFA, 0xF2);
-    pub const LINE: Color32 = Color32::from_rgb(0x24, 0x23, 0x26);
-    pub const ACCENT: Color32 = Color32::from_rgb(0xE1, 0x26, 0x2F);
-    pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0xEE, 0x3F, 0x48);
-    pub const ACCENT_DOWN: Color32 = Color32::from_rgb(0x9F, 0x17, 0x20);
-    pub const OFF: Color32 = Color32::from_rgb(0x3A, 0x38, 0x3A);
-    pub const FOCUS: Color32 = Color32::from_rgb(0xF0, 0x5A, 0x62);
-    pub const GOOD: Color32 = Color32::from_rgb(102, 187, 106);
-    pub const WARN: Color32 = Color32::from_rgb(230, 184, 0);
-    pub const BAD: Color32 = Color32::from_rgb(0xE1, 0x26, 0x2F);
-    pub const NAV_HOVER: Color32 = Color32::from_rgb(0x16, 0x16, 0x18);
-    pub const NAV_SEL: Color32 = Color32::from_rgb(0x1E, 0x1D, 0x20);
-    pub const NAV_TEXT: Color32 = Color32::from_rgb(0xBD, 0xB6, 0xAC);
-    pub const BANNER_TEXT: Color32 = Color32::from_rgb(0xD8, 0xD1, 0xC6);
+    pub const BASE: Color32 = Color32::from_rgb(0x08, 0x0C, 0x12);
+    pub const PAGE: Color32 = Color32::from_rgb(0x0D, 0x14, 0x1F);
+    pub const CARD: Color32 = Color32::from_rgb(0x12, 0x1C, 0x2B);
+    pub const CARD_LINE: Color32 = Color32::from_rgb(0x1F, 0x30, 0x47);
+    pub const FIELD: Color32 = Color32::from_rgb(0x17, 0x23, 0x34);
+    pub const FIELD_HOVER: Color32 = Color32::from_rgb(0x20, 0x31, 0x47);
+    pub const FIELD_DOWN: Color32 = Color32::from_rgb(0x12, 0x1D, 0x2C);
+    pub const FIELD_LINE: Color32 = Color32::from_rgb(0x2C, 0x41, 0x5C);
+    pub const FIELD_OFF: Color32 = Color32::from_rgb(0x14, 0x1D, 0x2A);
+    pub const TEXT: Color32 = Color32::from_rgb(0xEE, 0xF4, 0xFA);
+    pub const SUB: Color32 = Color32::from_rgb(0x8E, 0xA4, 0xBD);
+    pub const DIM: Color32 = Color32::from_rgb(0x5D, 0x72, 0x8A);
+    pub const WHITE: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+    pub const LINE: Color32 = Color32::from_rgb(0x1B, 0x2A, 0x3E);
+    pub const ACCENT: Color32 = Color32::from_rgb(0x00, 0xB4, 0xD8);
+    pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x20, 0xC7, 0xE8);
+    pub const CTA: Color32 = Color32::from_rgb(0xE6, 0x39, 0x56);
+    pub const CTA_HOVER: Color32 = Color32::from_rgb(0xF5, 0x4D, 0x69);
+    pub const CTA_DOWN: Color32 = Color32::from_rgb(0xBE, 0x24, 0x40);
+    pub const OFF: Color32 = Color32::from_rgb(0x29, 0x37, 0x4A);
+    pub const FOCUS: Color32 = Color32::from_rgb(0x5C, 0xE1, 0xFF);
+    pub const GOOD: Color32 = Color32::from_rgb(0x38, 0xD9, 0x96);
+    pub const WARN: Color32 = Color32::from_rgb(0xF5, 0xB7, 0x31);
+    pub const BAD: Color32 = Color32::from_rgb(0xFF, 0x4D, 0x6D);
+    pub const NAV_HOVER: Color32 = Color32::from_rgb(0x14, 0x20, 0x30);
+    pub const NAV_SEL: Color32 = Color32::from_rgb(0x19, 0x29, 0x3D);
+    pub const NAV_TEXT: Color32 = Color32::from_rgb(0x9C, 0xB2, 0xC9);
+    pub const BANNER_TEXT: Color32 = Color32::from_rgb(0xD3, 0xE1, 0xF0);
+    pub const CHIP: Color32 = Color32::from_rgb(0x13, 0x22, 0x35);
+    pub const CHIP_LINE: Color32 = Color32::from_rgb(0x24, 0x3E, 0x5C);
 }
 pub(super) use ui_colors as c;
 
@@ -166,7 +170,7 @@ pub(super) fn dark_title_bar() {
                 if DwmSetWindowAttribute(hwnd, 20, (&raw const on).cast(), 4) != 0 {
                     DwmSetWindowAttribute(hwnd, 19, (&raw const on).cast(), 4);
                 }
-                let caption: u32 = 0x000C_0B0B;
+                let caption: u32 = 0x0012_0C08;
                 DwmSetWindowAttribute(hwnd, 35, (&raw const caption).cast(), 4);
             }
         }

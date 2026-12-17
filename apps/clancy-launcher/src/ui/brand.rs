@@ -1,30 +1,24 @@
-//! The Clancy mark (the brand kit's app icon): a broken C in signal red, a red
-//! bar down its middle and the C's mirror in paper, drawn from its outline as
-//! convex pieces, so that it is sharp at any size; and the window's icon made
-//! from the same pieces.
+//! The ViceForge mark: a forged dual-wing V (electric cyan left wing, electric coral right
+//! wing) with an ice-white forge spark suspended in its valley, drawn from convex polygons so
+//! that it stays sharp at any size; and the window's icon rasterised from the same pieces.
 
 use eframe::egui::{self, Color32, Pos2, Rect, Shape, Stroke};
 
-/// Signal red, paper and charcoal of the brand kit.
-pub(super) const RED: Color32 = Color32::from_rgb(0xE1, 0x26, 0x2F);
-pub(super) const PAPER: Color32 = Color32::from_rgb(0xE8, 0xE1, 0xD6);
-pub(super) const CHARCOAL: Color32 = Color32::from_rgb(0x0B, 0x0B, 0x0C);
+/// Electric cyan, electric coral, ice white, and midnight slate of the ViceForge mark.
+pub(super) const CYAN: Color32 = Color32::from_rgb(0x00, 0xC2, 0xEE);
+pub(super) const CORAL: Color32 = Color32::from_rgb(0xFF, 0x4D, 0x6D);
+pub(super) const ICE: Color32 = Color32::from_rgb(0xEE, 0xF4, 0xFA);
+pub(super) const MIDNIGHT: Color32 = Color32::from_rgb(0x08, 0x0C, 0x12);
 
 /// The mark's pieces in a 1024 square, each convex and clockwise (y down):
-/// the red C (top arm, stem, bottom arm), the red bar, the paper pieces
-/// (each arm of the mirror in two).
-const PIECES: [(bool, &[(f32, f32)]); 8] = [
-    (true, &[(163.0, 296.0), (410.0, 133.0), (410.0, 308.0), (278.0, 388.0)]),
-    (true, &[(163.0, 296.0), (278.0, 388.0), (278.0, 635.0), (163.0, 727.0)]),
-    (true, &[(163.0, 727.0), (278.0, 635.0), (410.0, 716.0), (410.0, 890.0)]),
-    (true, &[(471.0, 102.0), (543.0, 102.0), (543.0, 920.0), (471.0, 920.0)]),
-    (false, &[(614.0, 133.0), (861.0, 296.0), (727.0, 318.0), (614.0, 245.0)]),
-    (false, &[(727.0, 318.0), (861.0, 296.0), (861.0, 482.0), (727.0, 400.0)]),
-    (false, &[(614.0, 890.0), (614.0, 778.0), (727.0, 708.0), (861.0, 727.0)]),
-    (false, &[(727.0, 708.0), (727.0, 624.0), (861.0, 542.0), (861.0, 727.0)]),
+/// left cyan wing, right coral wing, and the top ice-white forge diamond spark.
+const PIECES: [(Color32, &[(f32, f32)]); 3] = [
+    (CYAN, &[(160.0, 170.0), (348.0, 170.0), (496.0, 608.0), (496.0, 876.0)]),
+    (CORAL, &[(676.0, 170.0), (864.0, 170.0), (528.0, 876.0), (528.0, 608.0)]),
+    (ICE, &[(512.0, 200.0), (586.0, 310.0), (512.0, 420.0), (438.0, 310.0)]),
 ];
-/// The square the pieces fill, in the same units: the icon's mark without its margin.
-const BOUNDS: (f32, f32, f32, f32) = (163.0, 102.0, 861.0, 920.0);
+/// The bounding box of the mark without its outer margin.
+const BOUNDS: (f32, f32, f32, f32) = (160.0, 170.0, 864.0, 876.0);
 
 /// The mark's pieces placed in `rect` (kept square, centred), each a
 /// convex polygon of its colour.
@@ -34,9 +28,9 @@ pub(super) fn mark_shapes(rect: Rect) -> Vec<Shape> {
     let origin = rect.center() - egui::vec2((x1 - x0) * scale / 2.0, (y1 - y0) * scale / 2.0);
     PIECES
         .iter()
-        .map(|(red, points)| {
+        .map(|(color, points)| {
             let points: Vec<Pos2> = points.iter().map(|&(x, y)| origin + egui::vec2((x - x0) * scale, (y - y0) * scale)).collect();
-            Shape::convex_polygon(points, if *red { RED } else { PAPER }, Stroke::NONE)
+            Shape::convex_polygon(points, *color, Stroke::NONE)
         })
         .collect()
 }
@@ -55,8 +49,8 @@ fn inside(points: &[(f32, f32)], x: f32, y: f32) -> bool {
     })
 }
 
-/// The window's icon, `n` pixels square: the mark on a charcoal rounded
-/// square, as the app icon is, each pixel the mean of 4 x 4 samples.
+/// The window's icon, `n` pixels square: the ViceForge V emblem on a midnight rounded
+/// square, each pixel the mean of 4 x 4 samples.
 pub(super) fn icon_rgba(n: usize) -> Vec<u8> {
     const SAMPLES: usize = 4;
     let full = 1024.0;
@@ -80,7 +74,7 @@ pub(super) fn icon_rgba(n: usize) -> Vec<u8> {
                     let colour = PIECES
                         .iter()
                         .find(|(_, points)| inside(points, x, y))
-                        .map_or(CHARCOAL, |(red, _)| if *red { RED } else { PAPER });
+                        .map_or(MIDNIGHT, |(color, _)| *color);
                     for (s, c) in sum.iter_mut().zip([colour.r(), colour.g(), colour.b(), 255]) {
                         *s += f32::from(c);
                     }
@@ -88,7 +82,6 @@ pub(super) fn icon_rgba(n: usize) -> Vec<u8> {
             }
             let i = (py * n + px) * 4;
             let count = (SAMPLES * SAMPLES) as f32;
-            // Colours weighted by their coverage (alpha), as a straight-alpha icon has them.
             let alpha = sum[3] / count;
             for k in 0..3 {
                 rgba[i + k] = if sum[3] > 0.0 { (sum[k] / sum[3] * 255.0).round() as u8 } else { 0 };
@@ -98,10 +91,6 @@ pub(super) fn icon_rgba(n: usize) -> Vec<u8> {
     }
     rgba
 }
-
-/// The mark's centre line (x) in the 1024 square, for a test.
-#[cfg(test)]
-const BAR_X: f32 = 507.0;
 
 #[cfg(test)]
 mod tests {
@@ -125,11 +114,11 @@ mod tests {
         let n = 64;
         let rgba = icon_rgba(n);
         let at = |x: usize, y: usize| &rgba[(y * n + x) * 4..(y * n + x) * 4 + 4];
+        let px = |v: f32| (v / 1024.0 * n as f32) as usize;
         assert_eq!(at(0, 0)[3], 0, "a corner stays clear");
-        let bar = (BAR_X / 1024.0 * n as f32) as usize;
-        assert_eq!(at(bar, n / 2), &[RED.r(), RED.g(), RED.b(), 255], "the bar is red");
-        assert_eq!(at(n / 2 + 6, n / 2), &[CHARCOAL.r(), CHARCOAL.g(), CHARCOAL.b(), 255], "between the pieces, charcoal");
-        let paper = (800.0 / 1024.0 * n as f32) as usize;
-        assert_eq!(at(paper, (380.0 / 1024.0 * n as f32) as usize), &[PAPER.r(), PAPER.g(), PAPER.b(), 255]);
+        assert_eq!(at(px(512.0), px(310.0)), &[ICE.r(), ICE.g(), ICE.b(), 255], "the centre spark is ice white");
+        assert_eq!(at(px(300.0), px(300.0)), &[CYAN.r(), CYAN.g(), CYAN.b(), 255], "the left wing is cyan");
+        assert_eq!(at(px(724.0), px(300.0)), &[CORAL.r(), CORAL.g(), CORAL.b(), 255], "the right wing is coral");
+        assert_eq!(at(px(512.0), px(740.0)), &[MIDNIGHT.r(), MIDNIGHT.g(), MIDNIGHT.b(), 255], "the bevel gap is midnight");
     }
 }

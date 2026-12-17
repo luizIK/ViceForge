@@ -204,7 +204,7 @@ fn segmented(ui: &mut egui::Ui, id: &str, values: &[String], labels: &[String], 
         } else if resp.hovered() && ui.is_enabled() {
             ui.painter().rect_filled(r, CornerRadius::same(7), c::FIELD_HOVER);
         }
-        let color = if !ui.is_enabled() { c::DIM } else if sel { c::WHITE } else { c::SUB };
+        let color = if !ui.is_enabled() { c::DIM } else if sel { c::BASE } else { c::SUB };
         paint_text(ui, r.center(), Align2::CENTER_CENTER, label, font.clone(), color);
         if resp.clicked() && !sel && ui.is_enabled() {
             *current = values[i].clone();
@@ -219,7 +219,7 @@ fn segmented(ui: &mut egui::Ui, id: &str, values: &[String], labels: &[String], 
 pub(super) fn button(ui: &mut egui::Ui, s: &str, primary: bool, min_width: f32, height: f32) -> egui::Response {
     let enabled = ui.is_enabled();
     let (fill, stroke, color) = if primary {
-        (if enabled { c::ACCENT } else { c::OFF }, Stroke::NONE, if enabled { c::WHITE } else { c::DIM })
+        (if enabled { c::ACCENT } else { c::OFF }, Stroke::NONE, if enabled { c::BASE } else { c::DIM })
     } else {
         (if enabled { c::FIELD } else { c::FIELD_OFF }, Stroke::NONE, if enabled { c::TEXT } else { c::DIM })
     };

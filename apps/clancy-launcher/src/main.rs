@@ -33,7 +33,7 @@ fn note_panics(logs: &std::path::Path) {
     let logs = logs.to_path_buf();
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let text = format!("Clancy launcher {} crashed at {}\n{info}\n", env!("CARGO_PKG_VERSION"), paths::stamp_now());
+        let text = format!("ViceForge launcher 3.0 (Clancy {}) crashed at {}\n{info}\n", env!("CARGO_PKG_VERSION"), paths::stamp_now());
         let _ = std::fs::create_dir_all(&logs);
         let _ = std::fs::write(logs.join("launcher-crash.log"), text);
         default(info);
@@ -57,15 +57,15 @@ fn main() -> eframe::Result<()> {
     }
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([940.0, 720.0])
-            .with_min_inner_size([760.0, 540.0])
-            .with_title("Clancy")
+            .with_inner_size([980.0, 740.0])
+            .with_min_inner_size([780.0, 560.0])
+            .with_title("ViceForge")
             .with_icon(std::sync::Arc::new(ui::window_icon())),
         centered: true,
         ..Default::default()
     };
     eframe::run_native(
-        "Clancy",
+        "ViceForge",
         options,
         Box::new(move |cc| {
             let app = ui::App::new(root, lang, page);

@@ -59,6 +59,10 @@ thread_local! {
     /// The thread's last fill no bind has taken: the table's address and
     /// its layout (0: none).
     static NOTE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    /// Per-thread cache of parsed immutable descriptor table layouts:
+    /// `(layout_addr, persistent)` -> `(slot_count, entries)`.
+    static LAYOUT_CACHE: std::cell::RefCell<crate::host::FastMap<(u64, bool), (u32, Box<[u32]>)>> =
+        std::cell::RefCell::new(crate::host::FastMap::default());
 }
 
 /// The title has filled the table at `table` (its CPU address, which is the
@@ -123,6 +127,18 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     if layout == 0 {
         return None;
     }
+    let key = (layout, persistent);
+    let cached = LAYOUT_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        cache.get(&key).map(|(count, entries)| {
+            out.extend_from_slice(entries);
+            *count
+        })
+    });
+    if let Some(count) = cached {
+        return Some(count);
+    }
+    let start_len = out.len();
     let byte = |at: u64| -> u32 {
         // SAFETY: a layout the title's fill or table object names, title
         // data that lives as long as the program or the object using it.
@@ -159,6 +175,14 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
             out.push(k | class << CLASS_SHIFT);
         }
     }
+    let parsed: Box<[u32]> = out[start_len..].into();
+    LAYOUT_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 2048 {
+            cache.clear();
+        }
+        cache.insert(key, (count, parsed));
+    });
     Some(count)
 }
 

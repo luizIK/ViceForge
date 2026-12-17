@@ -30,6 +30,19 @@ impl App {
         });
         let rate = rate.clamp(*play::RATE_RANGE.start(), *play::RATE_RANGE.end());
         self.s.set("frame_rate", rate.to_string());
+        // Output FPS cap after Frame Generation (CLANCY_OUTPUT_FPS): clean dropdown list.
+        let (out_values, out_labels) = self.choices("output_fps");
+        let mut out_cur = self.s.get("output_fps").to_owned();
+        if !out_values.contains(&out_cur) {
+            out_cur = out_values[0].clone();
+        }
+        let mut out_changed = false;
+        card(ui, self.t("out_fps"), self.t("out_fps_note"), true, |ui| {
+            out_changed = picker(ui, "output_fps", &out_values, &out_labels, &mut out_cur, 250.0);
+        });
+        if out_changed || self.s.get("output_fps") != out_cur {
+            self.s.set("output_fps", out_cur);
+        }
         self.toggle_card(ui, "vsync", "vsync", "vsync_note", true);
         self.toggle_card(ui, "even_pacing", "pacing", "pacing_note", true);
         self.toggle_card(ui, "hdr", "hdr", "hdr_note", true);

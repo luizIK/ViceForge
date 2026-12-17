@@ -5172,8 +5172,25 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
-/// The most bytes of chunks kept while no list holds them.
+/// The most bytes of chunks kept while no list holds them (128 MB on >= 10 GiB
+/// cards, 32 MB on <= 8 GiB cards; `CLANCY_BIND_SPARE_MB` overrides) so idle
+/// scratch chunks do not pin ~100 MB of scarce VRAM on 8 GB GPUs.
 const SPARE_MOST: u64 = 128 << 20;
+const SPARE_MOST_SMALL: u64 = 32 << 20;
+
+fn spare_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let small = crate::cardmem::small_card().unwrap_or(false);
+        let bytes = std::env::var("CLANCY_BIND_SPARE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|mb| (4..=512).contains(mb))
+            .map_or(if small { SPARE_MOST_SMALL } else { SPARE_MOST }, |mb| mb << 20);
+        tracing::info!(mb = bytes >> 20, small_vram = small, "perf: list bind scratch spare cap (CLANCY_BIND_SPARE_MB)");
+        bytes
+    })
+}
 
 // Lists share their scratch chunks: a list takes a chunk when it first
 // needs one, a small one first, and gives all of them back when it is
@@ -5346,9 +5363,10 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     }
     let mut freed = Vec::new();
     {
+        let limit = spare_most();
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
+            match spare.give(chunk, size, limit) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);
@@ -18082,6 +18100,9 @@ impl Host {
         // per present so a copy is never left for a later frame. Shared between
         // frame generation (`dlssfg`) and Reflex 2 Frame Warp (`latewarp`).
         let mut hudless = crate::hudless::presented(&shown.texture);
+        // Enforce optional final output FPS cap (`CLANCY_OUTPUT_FPS`) once per
+        // title present, frame-generation aware (MVFG 2x-6x, XeSS 2x-4x, FSR, DLSS).
+        crate::frame::pace_before_present();
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; clancy's own stays out.
         let streamline = crate::slfg::live();

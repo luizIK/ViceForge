@@ -544,6 +544,43 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// Drives the pause-menu "Quit to Desktop" row (`crate::pausequit`): watches
+/// `End` on keyboard, `LB + RB` on gamepad, and `Esc`/`Ctrl`/`B` to cancel
+/// when armed, stripping those inputs from the title when consumed.
+fn pause_quit_input(pads: &mut [Option<PadState>; PADS], mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    const CHORD: u32 = LEFT_SHOULDER | RIGHT_SHOULDER;
+    let trigger_key_down = keys.iter().any(|k| k.virtual_key == crate::pausequit::VK_QUIT);
+    let trigger_pad_chord = pads.iter().flatten().any(|p| (p.buttons & CHORD) == CHORD);
+    let cancel_key_down = keys.iter().any(|k| crate::pausequit::is_cancel_vk(k.virtual_key));
+    let cancel_pad_down = pads.iter().flatten().any(|p| (p.buttons & B) != 0);
+    let pad_mode = matches!(
+        last_input(),
+        Some(LastInput::Pad | LastInput::PlayStationPad | LastInput::NintendoPad)
+    );
+    let r = crate::pausequit::poll(
+        trigger_key_down,
+        trigger_pad_chord,
+        cancel_key_down,
+        cancel_pad_down,
+        pad_mode,
+    );
+    if r.strip_quit_key {
+        keys.retain(|k| k.virtual_key != crate::pausequit::VK_QUIT);
+    }
+    if r.strip_pad_chord {
+        for pad in pads.iter_mut().flatten() {
+            pad.buttons &= !CHORD;
+        }
+    }
+    if r.swallow_cancel {
+        keys.retain(|k| !crate::pausequit::is_cancel_vk(k.virtual_key));
+        for pad in pads.iter_mut().flatten() {
+            pad.buttons &= !B;
+        }
+    }
+    keys
+}
+
 /// Diagnostics: F7 captures the next frame with its targets
 /// (`clancy_gpu::capture::key`); F8, while the pass recorder is on
 /// (`clancy_gpu::passrec`), starts or stops its continuous recording. The
@@ -1048,7 +1085,7 @@ impl Hub {
         // they are over, with no mouse move needed.
         #[cfg(windows)]
         mouse::retake_after_release();
-        let (pads, keys) = {
+        let (mut pads, keys) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
@@ -1069,6 +1106,7 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
+        let keys = pause_quit_input(&mut pads, keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || clancy_gpu::pipeline::holding_input();

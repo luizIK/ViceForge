@@ -375,15 +375,30 @@ fn wanted() -> (Generator, u32) {
 /// side exactly while they are not 0.
 static GENERATED_EACH: AtomicU32 = AtomicU32::new(0);
 static RUNNING: AtomicU32 = AtomicU32::new(0);
+/// Frames generated on the most recent title present (0 when stepping aside in menus/loads or off).
+static ACTIVE_GENERATED: AtomicU32 = AtomicU32::new(0);
 
 /// The frames generated to each of the title's now (0: off).
 pub fn generated_each() -> u32 {
     GENERATED_EACH.load(Relaxed)
 }
 
-/// Whether AMD's frame generation generates now (for even pacing's default, `crate::frame`).
+/// The frames actually generated on the last present (0 when off or stepping aside with no inputs).
+pub(crate) fn active_generated_each() -> u32 {
+    if GENERATED_EACH.load(Relaxed) == 0 {
+        0
+    } else {
+        ACTIVE_GENERATED.load(Relaxed)
+    }
+}
+
+/// Whether AMD's or MVFG's frame generation generates now (for even pacing's default, `crate::frame`).
 pub(crate) fn fsr_generating() -> bool {
-    GENERATED_EACH.load(Relaxed) > 0 && RUNNING.load(Relaxed) == Generator::Fsr.index() as u32 + 1
+    GENERATED_EACH.load(Relaxed) > 0
+        && matches!(
+            RUNNING.load(Relaxed),
+            x if x == Generator::Fsr.index() as u32 + 1 || x == Generator::Mvfg.index() as u32 + 1
+        )
 }
 
 /// The generator that generates now.
@@ -2377,6 +2392,7 @@ pub(crate) fn present(
     let _zone = clancy_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
+        ACTIVE_GENERATED.store(0, Relaxed);
         return false;
     }
     let hudless = hudless.take();
@@ -2402,6 +2418,7 @@ pub(crate) fn present(
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
+        ACTIVE_GENERATED.store(0, Relaxed);
         counter.fetch_add(1, Relaxed);
         p.anew = true;
         p.earlier = None;
@@ -2479,6 +2496,8 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
+    // A frame of an MVFG capture ([`crate::mvfgdump`]), written once the list has run.
+    let mut dump = None;
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2592,10 +2611,19 @@ pub(crate) fn present(
                         }
                     }
                     Of::Mvfg(context) => {
+                        // When the interface was composited into the presented texture (no separate overlay plane),
+                        // generate from the HUD-less picture and apply ViceForge v5's translucent interface pass
+                        // (`PASS == 7`) over every generated frame so faint HUD borders do not freeze road pixels.
+                        let bare = hudless.as_ref().filter(|h| {
+                            crate::mvfg::interface_ready() && {
+                                let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
+                                (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
+                            }
+                        });
                         let frame = crate::mvfg::Frame {
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
-                            picture: &pictures.kept,
+                            picture: bare.unwrap_or(&pictures.kept),
                             outputs: &pictures.generated,
                             size,
                             format,
@@ -2606,6 +2634,18 @@ pub(crate) fn present(
                             reset,
                         };
                         failure = context.generate(list, &frame).err();
+                        if let (None, Some(bare)) = (&failure, bare)
+                            && let Err(why) =
+                                crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated, size, format)
+                        {
+                            static SAID: AtomicBool = AtomicBool::new(false);
+                            if !SAID.swap(true, Relaxed) {
+                                tracing::warn!("MVFG frame generation: the interface not put back ({why})");
+                            }
+                        }
+                        if failure.is_none() {
+                            dump = crate::mvfgdump::record(list, &frame, &pictures.kept);
+                        }
                     }
                 }
                 let to_show: Vec<_> = pictures
@@ -2627,6 +2667,9 @@ pub(crate) fn present(
     });
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    if let Some(dump) = dump.filter(|_| ran) {
+        crate::mvfgdump::sent(dump, &p.fence, p.sent);
+    }
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -2682,6 +2725,7 @@ pub(crate) fn present(
     p.failures = 0;
     p.anew = false;
     p.earlier = Some(view);
+    ACTIVE_GENERATED.store(each, Relaxed);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // Under AMD's swap chain (`crate::fsrfg::proxy`) FSR's frame is

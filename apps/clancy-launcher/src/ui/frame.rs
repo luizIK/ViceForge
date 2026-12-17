@@ -54,125 +54,125 @@ impl App {
         }
     }
 
-    pub(super) fn nav(&mut self, ui: &mut egui::Ui) {
+    /// Compact active pipeline chips shown in the launch dock.
+    fn dock_chips(&self) -> Vec<(String, bool)> {
+        let mut chips = Vec::new();
+        let res = match self.s.get("resolution") {
+            "default" | "" => self.t("v_res_default").to_owned(),
+            "monitor" => system::monitor_resolution(self.s.get("monitor")).unwrap_or_else(|| "Monitor".to_owned()),
+            other => other.replace('x', "×"),
+        };
+        chips.push((res, false));
+        let up = match self.s.get("upscaler") {
+            "game taa" => "TAA".to_owned(),
+            other => other
+                .replace("fsr ", "FSR ")
+                .replace("dlss ", "DLSS ")
+                .replace("ultra performance", "Ultra Perf")
+                .replace("ultra quality", "Ultra Qual")
+                .replace("performance", "Perf")
+                .replace("balanced", "Bal")
+                .replace("quality", "Qual")
+                .replace("native", "Native"),
+        };
+        chips.push((up, false));
+        let fg = self.s.get("frame_generation");
+        if fg != "off" && !fg.is_empty() {
+            let fg_text = if let Some(n) = fg.strip_prefix("mvfg ") {
+                format!("MVFG {} v7", n.replace('x', "×"))
+            } else {
+                fg.to_ascii_uppercase().replace('X', "×")
+            };
+            chips.push((fg_text, true));
+        }
+        if let Some(cap) = play::output_fps(self.s.get("output_fps")) {
+            chips.push((format!("Cap {cap} FPS"), true));
+        }
+        chips
+    }
+
+    pub(super) fn top_bar(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
-        // The mark and the name, the version under them.
-        let mark = Rect::from_min_size(pos2(rect.left() + 24.0, rect.top() + 26.0), vec2(28.0, 34.0));
-        super::brand::paint_mark(ui.painter(), mark);
-        let name = paint_text(ui, pos2(mark.right() + 12.0, mark.center().y - 3.0), Align2::LEFT_CENTER, "CLANCY", cond(21.0), c::TEXT);
-        paint_text(ui, pos2(name.left() + 1.0, name.bottom() - 1.0), Align2::LEFT_TOP, &format!("v{}", self.root.version), small(), c::DIM);
-        let top = mark.bottom() + 30.0;
-        const ROW: f32 = 42.0;
+        let p = ui.painter();
+        p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, c::LINE));
+
+        // Left: ViceForge V emblem + wordmark + version pill.
+        let mark = Rect::from_min_size(pos2(rect.left() + 18.0, rect.center().y - 14.0), vec2(28.0, 28.0));
+        super::brand::paint_mark(p, mark);
+        let title_r = paint_text(ui, pos2(mark.right() + 10.0, rect.center().y - 5.0), Align2::LEFT_CENTER, "VICEFORGE", cond(18.0), c::TEXT);
+        let badge_text = format!("4.0  \u{00B7}  base {}", self.root.version);
+        paint_text(ui, pos2(title_r.left() + 1.0, title_r.bottom() + 2.0), Align2::LEFT_TOP, &badge_text, FontId::new(pt(8.0), egui::FontFamily::Name("medium".into())), c::ACCENT);
+
+        // Right: compact Discord button (keeps community link accessible without a sidebar).
+        let discord_rect = Rect::from_min_size(pos2(rect.right() - 18.0 - 34.0, rect.center().y - 17.0), vec2(34.0, 34.0));
+        let d_resp = ui.interact(discord_rect, ui.scope_id().with("discord_top"), Sense::click());
+        let discord_blue = Color32::from_rgb(0x58, 0x65, 0xF2);
+        if d_resp.hovered() {
+            ui.painter().rect_filled(discord_rect, CornerRadius::same(8), c::NAV_HOVER);
+        }
+        ui.painter().rect_stroke(
+            discord_rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0, if d_resp.hovered() { discord_blue } else { c::CARD_LINE }),
+            StrokeKind::Inside,
+        );
+        paint_text(ui, discord_rect.center(), Align2::CENTER_CENTER, "\u{E8F2}", icon(12.0), discord_blue);
+        if d_resp.on_hover_text(self.t("discord_tip")).clicked() {
+            paths::open(paths::DISCORD_URL);
+        }
+
+        // Center/Right: horizontal pill navigation tabs for the 5 pages.
+        let nav_left = title_r.right().max(mark.right() + 128.0) + 18.0;
+        let nav_right = discord_rect.left() - 14.0;
+        let avail = (nav_right - nav_left).max(200.0);
+        let tab_font_sel = FontId::new(pt(10.5), egui::FontFamily::Name("semibold".into()));
+        let tab_font_off = FontId::new(pt(10.5), egui::FontFamily::Name("medium".into()));
+        let tab_widths: Vec<f32> = PAGES
+            .iter()
+            .map(|(_, key, _)| {
+                let lw = ui.fonts_mut(|f| f.layout_no_wrap(self.t(key).to_owned(), tab_font_sel.clone(), c::TEXT).size().x);
+                (lw + 42.0).max(88.0)
+            })
+            .collect();
+        let gap = 6.0;
+        let sum_w: f32 = tab_widths.iter().sum::<f32>() + gap * (PAGES.len().saturating_sub(1)) as f32;
+        let scale = if sum_w > avail { avail / sum_w } else { 1.0 };
+        let used_w = sum_w * scale;
+        let mut x = nav_left + ((avail - used_w) * 0.5).max(0.0);
+
         for (n, (_, key, glyph)) in PAGES.iter().enumerate() {
-            let r = Rect::from_min_size(pos2(rect.left() + 14.0, top + (ROW + 4.0) * n as f32), vec2(rect.width() - 26.0, ROW));
-            let resp = ui.interact(r, ui.scope_id().with(("nav", n)), Sense::click()).on_hover_text(fmt(self.t("nav_tip"), &[&format!("Ctrl+{}", n + 1)]));
+            let w = tab_widths[n] * scale;
+            let r = Rect::from_min_size(pos2(x, rect.center().y - 19.0), vec2(w, 38.0));
+            let resp = ui
+                .interact(r, ui.scope_id().with(("nav", n)), Sense::click())
+                .on_hover_text(fmt(self.t("nav_tip"), &[&format!("Ctrl+{}", n + 1)]));
             if resp.clicked() {
                 self.page = n;
             }
             let sel = self.page == n;
-            let p = ui.painter();
+            let painter = ui.painter();
             if sel {
-                p.rect_filled(r, CornerRadius::same(9), c::NAV_SEL);
-                p.rect_filled(Rect::from_min_size(pos2(r.left(), r.top() + 11.0), vec2(3.0, r.height() - 22.0)), CornerRadius::same(1), c::ACCENT);
+                painter.rect_filled(r, CornerRadius::same(9), c::NAV_SEL);
+                painter.rect_stroke(r, CornerRadius::same(9), Stroke::new(1.0, c::CHIP_LINE), StrokeKind::Inside);
+                painter.rect_filled(
+                    Rect::from_min_size(pos2(r.left() + 12.0, r.bottom() - 3.0), vec2((r.width() - 24.0).max(10.0), 3.0)),
+                    CornerRadius::same(2),
+                    c::ACCENT,
+                );
             } else if resp.hovered() {
-                p.rect_filled(r, CornerRadius::same(9), c::NAV_HOVER);
+                painter.rect_filled(r, CornerRadius::same(9), c::NAV_HOVER);
             }
-            // A new version: a red dot on Support, where the update is.
             if PAGES[n].0 == "support" && matches!(self.check, Check::New(_)) {
-                p.circle_filled(pos2(r.right() - 16.0, r.center().y), 4.0, c::ACCENT);
+                painter.circle_filled(pos2(r.right() - 8.0, r.top() + 8.0), 3.5, c::CTA);
             }
-            paint_text(ui, pos2(r.left() + 22.0, r.center().y), Align2::CENTER_CENTER, &glyph.to_string(), icon(12.0), if sel { c::ACCENT } else { c::SUB });
-            let font = FontId::new(pt(11.0), eframe::egui::FontFamily::Name(if sel { "semibold" } else { "medium" }.into()));
-            paint_text(ui, pos2(r.left() + 44.0, r.center().y), Align2::LEFT_CENTER, self.t(key), font, if sel || resp.hovered() { c::TEXT } else { c::NAV_TEXT });
-        }
-        let below = top + (ROW + 4.0) * PAGES.len() as f32 + 12.0;
-        // At the bottom: the Discord server, Support Clancy above it (outlined buttons), the
-        // supporters running above them.
-        let discord = Rect::from_min_size(pos2(rect.left() + 14.0, rect.bottom() - 18.0 - 40.0), vec2(rect.width() - 26.0, 40.0));
-        let card = discord.translate(vec2(0.0, -48.0));
-        if discord.top() >= below {
-            let resp = ui.interact(discord, ui.scope_id().with("discord"), Sense::click());
-            let p = ui.painter();
-            if resp.hovered() {
-                p.rect_filled(discord, CornerRadius::same(9), c::NAV_HOVER);
-            }
-            // Discord's own blue.
-            let blue = Color32::from_rgb(0x58, 0x65, 0xF2);
-            p.rect_stroke(discord, CornerRadius::same(9), Stroke::new(1.0, if resp.hovered() { blue } else { c::FIELD_LINE }), StrokeKind::Inside);
-            let label = "Discord";
-            let lw = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), strong(), c::TEXT).size().x);
-            let x = discord.center().x - (20.0 + lw) / 2.0;
-            paint_text(ui, pos2(x + 7.0, discord.center().y), Align2::CENTER_CENTER, "\u{E8F2}", icon(12.0), blue);
-            paint_text(ui, pos2(x + 20.0, discord.center().y), Align2::LEFT_CENTER, label, strong(), c::TEXT);
-            if resp.on_hover_text(self.t("discord_tip")).clicked() {
-                paths::open(paths::DISCORD_URL);
-            }
-        }
-        // Above it the top supporters, three rows in sight running upward through all of them
-        // (still under the pointer): a medal, the name, the amount.
-        let shown = self.donors.0.len().min(3);
-        let podium = Rect::from_min_max(pos2(card.left(), card.top() - 12.0 - 26.0 - 24.0 * shown as f32), pos2(card.right(), card.top() - 12.0));
-        if card.top() >= below {
-            // Two buttons side by side in the card's place, each with its own tip: PIX (the
-            // LivePix page, for Brazil) and Ko-fi (card or PayPal, for any other country).
-            const GAP: f32 = 6.0;
-            let half = ((card.width() - GAP) / 2.0).floor();
-            let ways = [
-                (Rect::from_min_size(card.min, vec2(half, card.height())), "donate", "PIX", "donate_tip", paths::DONATE_URL),
-                (Rect::from_min_size(pos2(card.max.x - half, card.top()), vec2(half, card.height())), "kofi", "Ko-fi", "donate_kofi_tip", paths::KOFI_URL),
-            ];
-            for (part, id, label, tip, url) in ways {
-                let resp = ui.interact(part, ui.scope_id().with(id), Sense::click());
-                let p = ui.painter();
-                if resp.hovered() {
-                    p.rect_filled(part, CornerRadius::same(9), c::NAV_HOVER);
-                }
-                p.rect_stroke(part, CornerRadius::same(9), Stroke::new(1.0, if resp.hovered() { c::ACCENT } else { c::FIELD_LINE }), StrokeKind::Inside);
-                let lw = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), strong(), c::TEXT).size().x);
-                let x = part.center().x - (18.0 + lw) / 2.0;
-                paint_text(ui, pos2(x + 6.0, part.center().y), Align2::CENTER_CENTER, "\u{EB51}", icon(11.0), c::ACCENT);
-                paint_text(ui, pos2(x + 18.0, part.center().y), Align2::LEFT_CENTER, label, strong(), c::TEXT);
-                if resp.on_hover_text(self.t(tip)).clicked() {
-                    paths::open(url);
-                }
-            }
-        }
-        if shown > 0 && podium.top() >= below {
-            let resp = ui.interact(podium, ui.scope_id().with("donors"), Sense::click());
-            let p = ui.painter();
-            p.rect_filled(podium, CornerRadius::same(10), if resp.hovered() { c::NAV_HOVER } else { c::NAV_SEL });
-            paint_text(ui, pos2(podium.left() + 12.0, podium.top() + 15.0), Align2::LEFT_CENTER, &self.t("donors_top").to_uppercase(), FontId::new(pt(8.5), eframe::egui::FontFamily::Name("cond".into())), c::SUB);
-            const ROW_H: f32 = 24.0;
-            let all = self.donors.0.len();
-            let rows = Rect::from_min_max(pos2(podium.left(), podium.top() + 26.0), pos2(podium.right(), podium.bottom() - 2.0));
-            // More than fit: about 10 points a second, the list followed by itself.
-            let shift = if all > shown && !resp.hovered() { (ui.ctx().input(|i| i.time) as f32 * 10.0) % (ROW_H * all as f32) } else { 0.0 };
-            let first = (shift / ROW_H) as usize;
-            for k in 0..=shown {
-                let n = (first + k) % all;
-                if k == shown && all <= shown {
-                    break;
-                }
-                let d = &self.donors.0[n];
-                let y = rows.top() + ROW_H * (first + k) as f32 - shift + ROW_H / 2.0;
-                let clip = ui.painter().with_clip_rect(rows);
-                let medal = pos2(podium.left() + 21.0, y);
-                clip.circle_filled(medal, 8.0, medal_colour(n));
-                let number = FontId::new(pt(7.5), eframe::egui::FontFamily::Name("cond".into()));
-                clip.text(medal, Align2::CENTER_CENTER, (n + 1).to_string(), number, if n < 3 { Color32::from_rgb(0x1A, 0x18, 0x1B) } else { c::TEXT });
-                let amount = clip.text(pos2(podium.right() - 12.0, y), Align2::RIGHT_CENTER, donors::reais(d.cents), small(), c::SUB);
-                let room = (amount.left() - 8.0) - (medal.x + 14.0);
-                let name = ui.fonts_mut(|f| f.layout(d.name.clone(), strong(), c::TEXT, f32::INFINITY));
-                let names = clip.with_clip_rect(Rect::from_min_max(pos2(medal.x + 14.0, rows.top()), pos2(medal.x + 14.0 + room, rows.bottom())).intersect(rows));
-                names.galley(pos2(medal.x + 14.0, y - name.size().y / 2.0), name, c::TEXT);
-            }
-            if all > shown && ui.ctx().input(|i| i.focused) {
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
-            }
-            if resp.on_hover_text(self.t("donors_tip")).clicked() {
-                self.page = PAGES.iter().position(|p| p.0 == "support").unwrap_or(self.page);
-                self.scroll_to_donors = true;
-            }
+            let font = if sel { tab_font_sel.clone() } else { tab_font_off.clone() };
+            let label = self.t(key);
+            let lw = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font.clone(), c::TEXT).size().x);
+            let content_w = 18.0 + lw;
+            let cx = r.center().x - content_w * 0.5;
+            paint_text(ui, pos2(cx + 6.0, r.center().y - 1.0), Align2::CENTER_CENTER, &glyph.to_string(), icon(11.0), if sel { c::ACCENT } else { c::SUB });
+            paint_text(ui, pos2(cx + 18.0, r.center().y - 1.0), Align2::LEFT_CENTER, label, font, if sel || resp.hovered() { c::TEXT } else { c::NAV_TEXT });
+            x += w + gap * scale;
         }
     }
 
@@ -182,12 +182,11 @@ impl App {
         // While this folder's game runs, PLAY ends it instead (after a question).
         let ending = !self.running.1.is_empty();
         let play_label = if ending { self.t("end_game") } else { self.t("play") };
-        let play_w = (ui.fonts_mut(|f| f.layout_no_wrap(play_label.to_owned(), cond(17.0), c::TEXT).size().x) + 90.0).max(180.0);
-        let play_rect = Rect::from_min_size(pos2(rect.right() - 24.0 - play_w, rect.center().y - 23.0), vec2(play_w, 46.0));
+        let play_w = (ui.fonts_mut(|f| f.layout_no_wrap(play_label.to_owned(), cond(17.0), c::TEXT).size().x) + 92.0).max(184.0);
+        let play_rect = Rect::from_min_size(pos2(rect.right() - 22.0 - play_w, rect.center().y - 23.0), vec2(play_w, 46.0));
         let enabled = self.root.layer.is_some() && self.task.is_none();
         let mut clicked = false;
-        let home = false;
-        if !home { ui.scope_builder(egui::UiBuilder::new().max_rect(play_rect), |ui| {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(play_rect), |ui| {
             ui.add_enabled_ui(enabled, |ui| {
                 let (r, resp) = ui.allocate_exact_size(vec2(play_w, 46.0), Sense::click());
                 let on = ui.is_enabled();
@@ -202,11 +201,11 @@ impl App {
                         c::FIELD
                     }
                 } else if resp.is_pointer_button_down_on() {
-                    c::ACCENT_DOWN
+                    c::CTA_DOWN
                 } else if resp.hovered() {
-                    c::ACCENT_HOVER
+                    c::CTA_HOVER
                 } else {
-                    c::ACCENT
+                    c::CTA
                 };
                 ui.painter().rect_filled(r, CornerRadius::same(10), fill);
                 if ending {
@@ -221,35 +220,49 @@ impl App {
                 let h = 13.0 * 0.58;
                 let color = if on { c::WHITE } else { c::DIM };
                 if ending {
-                    // A stop square in place of the play triangle.
                     ui.painter().rect_filled(Rect::from_center_size(pos2(left + 6.5, cy), vec2(12.0, 12.0)), CornerRadius::same(1), c::BAD);
                 } else {
                     ui.painter().add(egui::Shape::convex_polygon(vec![pos2(left, cy - h), pos2(left + 13.0, cy), pos2(left, cy + h)], color, Stroke::NONE));
                 }
                 paint_text(ui, pos2(left + 25.0, cy), Align2::LEFT_CENTER, play_label, cond(17.0), color);
-                let r = resp;
-                clicked = r.on_hover_text(self.t(if ending { "end_game_tip" } else { "play_tip" })).clicked();
+                clicked = resp.on_hover_text(self.t(if ending { "end_game_tip" } else { "play_tip" })).clicked();
             });
-        }); }
+        });
+
         // The Enter keycap left of PLAY.
         let kw = ui.fonts_mut(|f| f.layout_no_wrap("Enter".to_owned(), small(), c::SUB).size().x) + 16.0;
         let key = Rect::from_min_size(pos2(play_rect.left() - 12.0 - kw, rect.center().y - 11.0), vec2(kw, 22.0));
-        // The status on the left: ready, or what is missing (a click shows Home's status).
+
+        // Left: status dot + ready/missing + live active pipeline chips.
         let ok = self.ok();
         let status = if ok { self.t("ready") } else { self.t("missing") };
-        let sr = paint_text(ui, pos2(rect.left() + 32.0 + 16.0, rect.center().y), Align2::LEFT_CENTER, status, strong(), if ok { c::TEXT } else { c::ACCENT });
-        ui.painter().circle_filled(pos2(rect.left() + 32.0 + 4.0, rect.center().y), 4.5, if ok { c::GOOD } else { c::ACCENT });
+        ui.painter().circle_filled(pos2(rect.left() + 24.0, rect.center().y), 4.5, if ok { c::GOOD } else { c::CTA });
+        let sr = paint_text(ui, pos2(rect.left() + 36.0, rect.center().y), Align2::LEFT_CENTER, status, strong(), if ok { c::TEXT } else { c::CTA });
         let sresp = ui.interact(sr.expand(6.0), ui.scope_id().with("status"), Sense::click());
         if !ok && sresp.on_hover_text(self.t("missing_tip")).clicked() {
             self.page = 0;
         }
-        // The Enter keycap beside PLAY, where it fits right of the status.
+
+        // Active pipeline summary chips beside status, where space permits.
+        let mut cx = sr.right() + 18.0;
+        let max_chip_x = key.left() - 14.0;
+        for (chip, accent) in self.dock_chips() {
+            let cw = ui.fonts_mut(|f| f.layout_no_wrap(chip.clone(), small(), c::TEXT).size().x) + 18.0;
+            if cx + cw > max_chip_x {
+                break;
+            }
+            let cr = Rect::from_min_size(pos2(cx, rect.center().y - 12.0), vec2(cw, 24.0));
+            ui.painter().rect_filled(cr, CornerRadius::same(6), c::CHIP);
+            ui.painter().rect_stroke(cr, CornerRadius::same(6), Stroke::new(1.0, if accent { c::ACCENT } else { c::CHIP_LINE }), StrokeKind::Inside);
+            paint_text(ui, cr.center(), Align2::CENTER_CENTER, &chip, small(), if accent { c::ACCENT } else { c::SUB });
+            cx += cw + 6.0;
+        }
+
         if key.left() > sr.right() + 24.0 {
             let p = ui.painter();
             p.rect_stroke(key, CornerRadius::same(5), Stroke::new(1.0, c::FIELD_LINE), StrokeKind::Inside);
             paint_text(ui, key.center(), Align2::CENTER_CENTER, "Enter", small(), c::SUB);
         }
-        let _ = key;
         let _ = nav_w;
         if clicked && ending {
             self.ask(self.t("m_end_game"), Kind::Question, Then::EndOnly(self.running.1.clone()));
