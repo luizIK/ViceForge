@@ -1,0 +1,180 @@
+//! The Clancy launcher (`Clancy Launcher.exe`): what `launcher.ps1` did, as a native window with
+//! no script behind it.
+//!
+//! Arguments: `--lang en|pt` (the launcher's language, over `launcher.ini`); `--page 0..4` (the
+//! page it opens on); `--dry-run` (no window: prints what PLAY would write and start, to the
+//! console it was started from); `--update` (no window: what the update button does, told
+//! there); `--get-deps` (no window: the DLLs a new folder is offered, fetched and checked).
+#![windows_subsystem = "windows"]
+
+mod cachesize;
+mod deps;
+#[cfg(test)]
+mod iconres;
+mod donors;
+mod keymap;
+mod mods;
+mod nativekeys;
+mod optiscaler;
+mod options;
+mod paths;
+mod play;
+mod services;
+mod settings;
+mod system;
+mod texts;
+mod ui;
+mod update;
+
+/// A panic of the launcher written to `logs\launcher-crash.log` (what and where in the source,
+/// the version and when), before the default report: the window closing with no word otherwise
+/// left nothing a player could send. The logs zip takes it with the others.
+fn note_panics(logs: &std::path::Path) {
+    let logs = logs.to_path_buf();
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let text = format!("Clancy launcher {} crashed at {}\n{info}\n", env!("CARGO_PKG_VERSION"), paths::stamp_now());
+        let _ = std::fs::create_dir_all(&logs);
+        let _ = std::fs::write(logs.join("launcher-crash.log"), text);
+        default(info);
+    }));
+}
+
+fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let lang = args.iter().position(|a| a == "--lang").and_then(|i| args.get(i + 1)).cloned();
+    let page = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).and_then(|p| p.parse::<usize>().ok());
+    let root = paths::Root::find();
+    note_panics(&root.dir.join("logs"));
+    if args.iter().any(|a| a == "--dry-run") {
+        std::process::exit(dry_run(&root));
+    }
+    if args.iter().any(|a| a == "--update") {
+        std::process::exit(update_now(&root));
+    }
+    if args.iter().any(|a| a == "--get-deps") {
+        std::process::exit(get_deps(&root));
+    }
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([940.0, 720.0])
+            .with_min_inner_size([760.0, 540.0])
+            .with_title("Clancy")
+            .with_icon(std::sync::Arc::new(ui::window_icon())),
+        centered: true,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Clancy",
+        options,
+        Box::new(move |cc| {
+            let app = ui::App::new(root, lang, page);
+            ui::fonts(&cc.egui_ctx, app.chinese());
+            ui::style(&cc.egui_ctx);
+            Ok(Box::new(app))
+        }),
+    )
+}
+
+/// `--dry-run`: the files and the environment PLAY would write and the command it would start,
+/// printed to the console this was started from; 1 when there is no layer or no game folder.
+fn dry_run(root: &paths::Root) -> i32 {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    // SAFETY: the parent's console, if it has one.
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    let s = settings::Settings::load(&root.ini());
+    let mut root = root.clone();
+    root.with_data(s.get("data_dir"));
+    let Some(layer) = &root.layer else {
+        println!("clancy.exe not found (bin\\clancy.exe, or clancy.exe beside the launcher)");
+        return 1;
+    };
+    if paths::game_exe(s.get("game_dir")) != paths::GameExe::Ok {
+        println!("game folder not set or wrong in {}", root.ini().display());
+        return 1;
+    }
+    if let Some(id) = paths::title_id(s.get("game_dir")) {
+        let (file, menu) = play::menu_choices(&s, Some(layer));
+        let data = layer.data.join(&id);
+        for (name, values) in [("settings.ini", &file), ("menu_style.ini", &menu)] {
+            for (k, v) in values {
+                println!("{}: {k} = {v}", data.join(name).display());
+            }
+        }
+    }
+    let id = paths::title_id(s.get("game_dir"));
+    for (k, v) in play::environment(&s, layer, id.is_some(), &paths::stamp_now()) {
+        println!("{k}={v}");
+    }
+    println!("{} {}", layer.exe.display(), play::arguments(&s).join(" "));
+    println!("log: {}", layer.home.join("logs").join("play.log").display());
+    0
+}
+
+/// `--update`: the latest release checked and, if newer, installed over this folder, as the
+/// window's update does; 0 when up to date or updated.
+fn update_now(root: &paths::Root) -> i32 {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    // SAFETY: the parent's console, if it has one.
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    if !root.packaged {
+        println!("not a release folder (no bin\\clancy.exe beside the launcher)");
+        return 1;
+    }
+    let release = match update::latest() {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            println!("no release found");
+            return 1;
+        }
+        Err(e) => {
+            println!("check failed: {e:#}");
+            return 1;
+        }
+    };
+    let mine = update::order_of(&root.version);
+    println!("installed {}, latest {}", root.version, release.version_text());
+    if !mine.is_some_and(|m| release.order > m) {
+        println!("up to date");
+        return 0;
+    }
+    let progress: update::Progress = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    match update::install(root, &release, &progress) {
+        Ok(()) => {
+            println!("updated to {}", release.version_text());
+            0
+        }
+        Err(e) => {
+            println!("update failed: {e:#}");
+            1
+        }
+    }
+}
+
+/// `--get-deps`: the Agility SDK, FSR and (with an NVIDIA card) DLSS into the layer's `bin`, as
+/// a new folder is offered them; 0 when every one is in place.
+fn get_deps(root: &paths::Root) -> i32 {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    // SAFETY: the parent's console, if it has one.
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    let Some(layer) = &root.layer else {
+        println!("clancy.exe not found");
+        return 1;
+    };
+    let mut sets = vec![deps::Set::Agility, deps::Set::Fsr];
+    if system::has_nvidia() {
+        sets.push(deps::Set::Dlss);
+    }
+    let progress: update::Progress = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let mut failed = 0;
+    for set in sets {
+        match deps::install(&layer.bin, set, &progress) {
+            Ok(lines) => lines.iter().for_each(|l| println!("{l}")),
+            Err(e) => {
+                failed += 1;
+                println!("{set:?}: FAILED - {e:#}");
+            }
+        }
+    }
+    i32::from(failed > 0)
+}

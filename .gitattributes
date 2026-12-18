@@ -1,0 +1,11 @@
+# The translated shader cache hashes these sources verbatim.
+# Keep cache keys stable across Git checkout settings.
+crates/clancy-shader/src/**/*.rs text eol=lf
+crates/clancy-gpu/src/shader_cache.rs text eol=lf
+
+# Shell scripts and their env files run on Linux: LF whatever the checkout.
+linux/**/*.sh text eol=lf
+linux/*.env text eol=lf
+
+# Compiled shaders the layer ships (rt_omm_bake/bake.dxil).
+*.dxil binary
