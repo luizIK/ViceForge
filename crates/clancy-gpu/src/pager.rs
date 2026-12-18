@@ -520,6 +520,32 @@ fn raise_budget(asked: u64, card: u64) -> bool {
 /// A category budget under this stays the title's own when the pool's is lowered (1.9).
 const SMALL_CATEGORY: u64 = 64 << 20;
 
+/// ViceForge: how far above the pool's budget the title's category budgets
+/// are lowered to, in bytes (`CLANCY_STREAM_CATEGORY_EXTRA_MB`; by default
+/// 800 MB on a dedicated card of 7 to 10 GiB, none on another, as Clancy
+/// 1.9.8). The category budgets are the title's own soft limits by kind of
+/// streamed data, counted on its side with the chunks that live only in the
+/// PC's memory; lowered in the pool's ratio (3000 of 3977 MB: the largest from
+/// 1029 to 776 MB), an 8 GB card's streamed textures stood past the largest
+/// (793 to 869 MB on the card) and the title gave up and loaded again the
+/// same textures in a cycle: things a little way off going blurred and sharp
+/// again every second or two with the camera still (ViceForge 4.0.1 on an
+/// RX 6600, 18/12). ViceForge 3.5.3 on Clancy 1.9.1 lowered them as for a
+/// pool 1000 MB above its budget (2800 asked: the largest at 983 MB) and did
+/// not cycle; 800 above 3000 is that 983 MB again. The pool's own budget, and
+/// with it the card's memory, is not changed.
+fn category_extra(small: bool) -> u64 {
+    let asked = std::env::var("CLANCY_STREAM_CATEGORY_EXTRA_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+    asked.unwrap_or(if small { 800 } else { 0 }).min(1 << 20) << 20
+}
+
+/// The pool budget the category budgets are lowered in the ratio of: the
+/// pool's `asked` and [`category_extra`]'s `extra`, never past the title's
+/// `own`; a multiple of 64 KiB.
+fn category_ask(asked: u64, own: u64, extra: u64) -> u64 {
+    asked.saturating_add(extra).min(own) & !0xFFFF
+}
+
 /// The budget of a category whose title's own is `own_category`, with the pool's lowered from
 /// `own` to `asked`: in the same ratio, a multiple of 64 KiB, but a small one (under
 /// [`SMALL_CATEGORY`]) stays the title's. The small ones (16, 8, 16 and 1 MB as Series X)
@@ -613,6 +639,9 @@ fn lower_budget() {
         tracing::warn!(asked_mb = asked >> 20, title_mb = own >> 20, "{}", above_own_line(asked, own, source));
         return;
     }
+    let card = host.map_or(0, crate::host::Host::adapter_memory);
+    let extra = category_extra(uma == Some(false) && (7u64 << 30..10u64 << 30).contains(&card));
+    let cat_asked = category_ask(asked, own, extra);
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
         let at = (t.categories + i * 8) as *mut u64;
@@ -621,9 +650,19 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = lowered_category(c[0], asked, own);
+            c[1] = lowered_category(c[0], cat_asked, own);
             at.write_volatile(c[1]);
         }
+    }
+    if cat_asked != asked {
+        tracing::info!(
+            pool_mb = asked >> 20,
+            categories_as_mb = cat_asked >> 20,
+            "streamed memory: the title's category budgets lowered as for a pool of {} MB, {} MB above its budget \
+             (CLANCY_STREAM_CATEGORY_EXTRA_MB; 0: in the pool's ratio, as Clancy 1.9.8)",
+            cat_asked >> 20,
+            (cat_asked - asked) >> 20
+        );
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
@@ -2485,6 +2524,13 @@ mod tests {
         let mb = |n: u64| n << 20;
         // Series X's 3977 MB pool lowered to 3000: the large categories in its ratio.
         assert_eq!(super::lowered_category(mb(1029), mb(3000), mb(3977)), 0x3083_0000);
+        // ViceForge: 800 MB above a 3000 MB pool, the largest as ViceForge 3.5.3 had it; never
+        // past the title's own; none asked, the pool's ratio.
+        let cat = super::category_ask(mb(3000), mb(3977), mb(800));
+        assert_eq!(cat, mb(3800));
+        assert_eq!(super::lowered_category(mb(1029), cat, mb(3977)) >> 20, 983);
+        assert_eq!(super::category_ask(mb(3500), mb(3977), mb(800)), mb(3977));
+        assert_eq!(super::category_ask(mb(3000), mb(3977), 0), mb(3000));
         assert_eq!(super::lowered_category(mb(100), mb(3000), mb(3977)) >> 20, 75);
         // The small ones stay.
         for small in [16, 8, 1, 0] {

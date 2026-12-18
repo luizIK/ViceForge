@@ -683,8 +683,10 @@ fn pressure_on() -> bool {
 }
 
 /// ViceForge: whether the streaming pressure follows the card's memory alone
-/// (`CLANCY_STREAM_PRESSURE_STEADY`, on by default on a small card, where the
-/// pressure is on; `0`: Clancy 1.9.8's own steps). On an 8 GB card with
+/// (`CLANCY_STREAM_PRESSURE_STEADY=1`; off by default since 4.0.2, Clancy
+/// 1.9.8's own steps: with the texture detail two levels down the pressure
+/// takes nothing more off, and the cycle below came from the title's category
+/// budgets, `crate::pager::category_extra`). On an 8 GB card with
 /// another frame generator on top (OptiScaler's XeFG) the card sat at its
 /// target and the pool at its budget, and the refusals the title retries
 /// without end raised the pressure to the top within half a second; the calm
@@ -697,7 +699,7 @@ fn pressure_on() -> bool {
 /// to the top past its budget, where the system would move memory out.
 fn pressure_steady() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    small_card_switch("CLANCY_STREAM_PRESSURE_STEADY", &ON)
+    *ON.get_or_init(|| clancy_core::switch::on("CLANCY_STREAM_PRESSURE_STEADY"))
 }
 
 /// [`pressure_steady`]'s sample: refusals count only with the card past its
