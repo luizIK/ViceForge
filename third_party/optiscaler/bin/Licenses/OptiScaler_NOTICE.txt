@@ -1,0 +1,24 @@
+OptiScaler v10.0.0-dev (commit 4b87faaa, build 20261215_040204)
+================================================================
+
+bin\d3d12.dll is OptiScaler (OptiScaler.dll renamed to d3d12.dll, the way its
+setup_windows.bat installs it), with the files of bin\OptiScaler\.
+
+OptiScaler is free software under the GNU General Public License v3.0
+(OptiScaler_LICENSE.txt). Source code: https://github.com/optiscaler/OptiScaler
+(the commit this build was made from: 4b87faaa). OptiScaler is free to
+download: if you paid for these files, you were scammed.
+
+Taken from the package "Optiscaler v10 - FixFel & MFGUnlocker" v2 by xnake1
+(https://github.com/xnake1/Optiscaler-FixFel-and-MFGUnlocker).
+
+Other licences in this folder, for the files that come with it:
+- Intel XeSS (OptiScaler\libxess.dll, libxess_dx11.dll, libxess_fg.dll,
+  libxell.dll): XeSS_LICENSE.txt
+- AMD FidelityFX (OptiScaler\amd_fidelityfx_*.dll): FidelityFX_v1_LICENSE.md,
+  FidelityFX_v2_LICENSE.md
+- Microsoft DirectX 12 Agility SDK (OptiScaler\D3D12_OptiScaler\D3D12Core.dll):
+  DirectX_LICENSE.txt
+- MFG Unlocker 1.7.3 (OptiScaler\plugins\MFGUnlocker.asi):
+  MFG-Unlocker_LICENSE.txt (MIT) and MFG-Unlocker_NOTICE.md
+- FixFel (OptiScaler\plugins\FixFel.asi): FixFel_NOTICE.txt

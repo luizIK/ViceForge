@@ -86,3 +86,7 @@ Thumbs.db
 /launcher/launcher.ini
 !crates/clancy-gpu/src/rt_omm_bake/bake.dxil
 __pycache__/
+
+# The one exception to RULE #1 for third-party binaries: OptiScaler v10 + FixFel + MFG Unlocker,
+# redistributable with their licences, for the first-install zip (third_party/optiscaler/README.md).
+!/third_party/optiscaler/**

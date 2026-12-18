@@ -1,0 +1,11 @@
+FixFel.asi 1.0.0.0 - by FelipeAerre
+====================================
+
+OptiScaler\plugins\FixFel.asi removes the ~330 deg/s camera turn clamp of the
+game (build 1.0.2.1) in memory, so OptiScaler's frame generation has no
+artifacts on fast camera turns. It changes nothing on disk.
+
+Author: FelipeAerre. Source code (about 240 lines of C, to read and build
+yourself): https://github.com/xnake1/Optiscaler-FixFel-and-MFGUnlocker/tree/main/src
+Shipped here with the package "Optiscaler v10 - FixFel & MFGUnlocker" v2 by
+xnake1, with permission.
