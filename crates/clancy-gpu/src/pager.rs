@@ -535,28 +535,104 @@ const SMALL_CATEGORY: u64 = 64 << 20;
 /// not cycle; 800 above 3000 is that 983 MB again. The pool's own budget, and
 /// with it the card's memory, is not changed.
 ///
-/// ViceForge 4.0.3: by default at least as far as a pool of
-/// [`CATEGORY_POOL_LEAST`] (3800 MB), so a pool budget asked for under
-/// 3000 MB (2600 in ViceForge's launcher.ini, to keep the card further from
-/// the system's budget) keeps the same 983 MB and does not bring the cycle
-/// back.
-fn category_extra(small: bool, pool: u64) -> u64 {
+///
+/// ViceForge 4.0.4: with the CPU's chunks apart ([`cpu_separate`]) the pool's
+/// budget is the GPU's alone (2250 MB), and the categories, which the title
+/// still counts with the CPU's chunks, are lowered as for a pool 1000 MB
+/// above it, as ViceForge 3.5.3 did (the largest at 840.9 MB; 2.5 hours on an
+/// RX 6600 with no cycle).
+fn category_extra(small: bool, separate: bool) -> u64 {
     let asked = std::env::var("CLANCY_STREAM_CATEGORY_EXTRA_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
     match asked {
         Some(mb) => mb.min(1 << 20) << 20,
-        None if small => default_category_extra(pool),
-        None => 0,
+        None => default_category_extra(small, separate),
     }
 }
 
-/// The least pool the category budgets of a dedicated card of 7 to 10 GiB are
-/// lowered as for, by default ([`category_extra`]).
-const CATEGORY_POOL_LEAST: u64 = 3800 << 20;
+/// [`category_extra`]'s default: 1000 MB with the CPU's chunks apart, 800 on
+/// a dedicated card of 7 to 10 GiB otherwise, none on another.
+fn default_category_extra(small: bool, separate: bool) -> u64 {
+    match (separate, small) {
+        (true, _) => 1000 << 20,
+        (false, true) => 800 << 20,
+        (false, false) => 0,
+    }
+}
 
-/// [`category_extra`]'s default on such a card for a pool budget of `pool`
-/// bytes: 800 MB, or up to [`CATEGORY_POOL_LEAST`] where that is more.
-fn default_category_extra(pool: u64) -> u64 {
-    (800u64 << 20).max(CATEGORY_POOL_LEAST.saturating_sub(pool))
+// ---------------------------------------------------------------------------
+// ViceForge: the CPU's chunks apart (ported from ViceForge 3.5.3).
+//
+// The title counts in its pool's use both kinds of chunk of a resource map:
+// the virtual ones, which live only in the PC's memory (the layer's arena,
+// Windows' pages), and the physical ones, which the layer places on the card.
+// Lowered to 3000 MB on an 8 GB card, the pool's budget held the two together,
+// and what of it lay on the card moved with the mix: on an RX 6600 the card's
+// use stood at its budget most of a run (6.4-6.9 of 6.8 GB), one jump took it
+// 325 MB past, and the system moved memory of the layer's to the PC's: the
+// wait for the GPU went from 5-8 ms a frame to 15-50 and the game from 22 fps
+// to 10-17 until it was started again (ViceForge 4.0.2 and 4.0.3, 18/12).
+// ViceForge 3.5.3 counted the virtual chunks apart, held only to a cap of the
+// PC's memory, with the pool's budget the GPU's alone (2250 MB, rising to
+// 2450): the card stood at 6.0 of 6.4 GB for two and a half hours.
+//
+// On by default on a dedicated card of 7 to 10 GiB (`CLANCY_STREAM_CPU_SEPARATE`,
+// `0` turns it off, `1` on for any card); settled when the pool's budget is
+// lowered ([`lower_budget`]), before any hand-out, and not changed after.
+
+/// Whether the CPU's chunks are counted apart (set once, [`lower_budget`]).
+static SEPARATE: AtomicBool = AtomicBool::new(false);
+/// The CPU's chunks held apart, bytes (for the log).
+static CPU_USED: AtomicU64 = AtomicU64::new(0);
+
+fn cpu_separate() -> bool {
+    SEPARATE.load(Relaxed)
+}
+
+/// `CLANCY_STREAM_CPU_SEPARATE` as asked (`value`), on a card that is a
+/// dedicated one of 7 to 10 GiB (`small`) or not.
+fn separate_asked(value: Option<&str>, small: bool) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true") => true,
+        Some("0" | "off" | "false") => false,
+        _ => small,
+    }
+}
+
+/// The cap of the CPU's chunks held apart (`CLANCY_STREAM_CPU_CAP_MB`, by
+/// default 6144 MB, at least 1024), bytes.
+fn cpu_cap_bytes() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let mb = std::env::var("CLANCY_STREAM_CPU_CAP_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(6144)
+            .max(1024);
+        mb << 20
+    })
+}
+
+/// The automatic budget of the GPU's chunks alone on a card of 7 to 10 GiB,
+/// with the CPU's apart (ViceForge 3.5.3's), MB.
+const AUTO_SEPARATE_MB: u64 = 2250;
+
+/// How far the elastic budget rises over the lowered one with the CPU's
+/// chunks apart (3.5.3's adaptive budget went from 2250 to 2450), bytes;
+/// `CLANCY_STREAM_ELASTIC_MOST_MB` names its most instead.
+const SEPARATE_RISE: u64 = 200 << 20;
+
+/// The elastic budget's most for a pool lowered to `lowered` from `own` in
+/// `arena` bytes: the title's own within the arena (Clancy 1.9.8), or with the
+/// CPU's chunks apart `lowered` and [`SEPARATE_RISE`] (`asked`, MB, in its
+/// place); never under `lowered`.
+fn elastic_most(lowered: u64, own: u64, arena: u64, separate: bool, asked: Option<u64>) -> u64 {
+    let top = own.min(arena);
+    let most = match (separate, asked) {
+        (_, Some(mb)) => (mb << 20).min(top),
+        (true, None) => lowered.saturating_add(SEPARATE_RISE).min(top),
+        (false, None) => top,
+    };
+    most.max(lowered) & !0xFFFF
 }
 
 /// The pool budget the category budgets are lowered in the ratio of: the
@@ -611,6 +687,15 @@ fn lower_budget() {
     let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
     let host = crate::host::host();
     let uma = host.and_then(crate::host::Host::uma);
+    // ViceForge: the CPU's chunks apart, settled before any hand-out.
+    let eight = {
+        let dedicated = host.map_or(0, crate::host::Host::adapter_memory);
+        let named = crate::cardmem::asked();
+        let card = if named != 0 && named < dedicated { named } else { dedicated };
+        uma == Some(false) && (7u64 << 30..10u64 << 30).contains(&card)
+    };
+    let separate = separate_asked(std::env::var("CLANCY_STREAM_CPU_SEPARATE").ok().as_deref(), eight);
+    SEPARATE.store(separate, Relaxed);
     if uma == Some(false) {
         // A card budget the launch named below the card's memory sizes it as a card of that much.
         let dedicated = host.map_or(0, crate::host::Host::adapter_memory);
@@ -641,13 +726,15 @@ fn lower_budget() {
                 fifths_budget(figures.map_or(0, |f| f.budget), card)
             })
             .flatten();
-        match fifths {
+        let auto = match fifths {
             Some(fifths) => {
                 tracing::info!(mb = fifths >> 20, "streamed memory: the automatic budget at three fifths of the card's (CLANCY_STREAM_AUTO_FIFTHS)");
                 fifths
             }
             None => auto_stream_budget_for_adapter(figures, dedicated, named, uma, auto_sized()),
-        }
+        };
+        // ViceForge: with the CPU's chunks apart, the GPU's alone (3.5.3's).
+        if separate && eight { auto.min(AUTO_SEPARATE_MB << 20) } else { auto }
     };
     if asked == 0 {
         return;
@@ -660,7 +747,7 @@ fn lower_budget() {
         return;
     }
     let card = host.map_or(0, crate::host::Host::adapter_memory);
-    let extra = category_extra(uma == Some(false) && (7u64 << 30..10u64 << 30).contains(&card), asked);
+    let extra = category_extra(uma == Some(false) && (7u64 << 30..10u64 << 30).contains(&card), separate);
     let cat_asked = category_ask(asked, own, extra);
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
@@ -690,6 +777,15 @@ fn lower_budget() {
     LOWERED.store(asked, Relaxed);
     BUDGET_FROM.store(from, Relaxed);
     set_elastic(asked, own, (ARENA[1].load(Relaxed) as u64) & !0xFFFF);
+    if separate {
+        tracing::info!(
+            gpu_budget_mb = asked >> 20,
+            elastic_most_mb = ELASTIC_MOST.load(Relaxed) >> 20,
+            cpu_cap_mb = cpu_cap_bytes() >> 20,
+            "streamed memory: the CPU's chunks counted apart (CLANCY_STREAM_CPU_SEPARATE; 0: as Clancy 1.9.8): the pool's \
+             budget is the GPU's alone, as in ViceForge 3.5.3"
+        );
+    }
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
@@ -720,7 +816,8 @@ fn above_own_line(asked: u64, own: u64, source: &str) -> String {
 /// rise to the title's own within the arena ("The elastic budget"), whether
 /// the lowered one was asked for at launch or set for the card.
 fn set_elastic(lowered: u64, own: u64, arena: u64) {
-    ELASTIC_MOST.store(own.min(arena).max(lowered), Relaxed);
+    let asked = std::env::var("CLANCY_STREAM_ELASTIC_MOST_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+    ELASTIC_MOST.store(elastic_most(lowered, own, arena, cpu_separate(), asked), Relaxed);
     ELASTIC_BASE.store(lowered, Relaxed);
     ELASTIC_NOW.store(lowered, Relaxed);
 }
@@ -1218,6 +1315,9 @@ struct State {
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
+    /// ViceForge: the CPU's chunks held apart from the title's count
+    /// ([`cpu_separate`]), bytes.
+    cpu_used: u64,
 }
 
 /// Settles resting blocks in place, keeping the vector's allocation for later waits.
@@ -1256,6 +1356,7 @@ impl State {
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
             counted: 0,
+            cpu_used: 0,
         }
     }
 
@@ -1462,11 +1563,18 @@ impl State {
             }
         }
         let asked = u64::from(n) * SLOT as u64;
+        // ViceForge: a CPU page apart from the title's count, to its cap.
+        let charged = gpu || !cpu_separate();
         // At or past it: a budget stepping back from a loan stands at the
         // use, never under it ([`repaid`]), but no small page may take the
         // use past it.
-        if t.used() >= t.budget() && !t.lend(PAGE as u64) {
-            refuse(REFUSED_BUDGET, asked);
+        if charged {
+            if t.used() >= t.budget() && !t.lend(PAGE as u64) {
+                refuse(REFUSED_BUDGET, asked);
+                return None;
+            }
+        } else if self.cpu_used.saturating_add(PAGE as u64) > cpu_cap_bytes() {
+            refuse(REFUSED_ROOM, asked);
             return None;
         }
         self.settle();
@@ -1479,7 +1587,12 @@ impl State {
             refuse(REFUSED_ROOM, asked);
             return None;
         }
-        t.set_used(t.used() + PAGE as u64);
+        if charged {
+            t.set_used(t.used() + PAGE as u64);
+        } else {
+            self.cpu_used += PAGE as u64;
+            CPU_USED.store(self.cpu_used, Relaxed);
+        }
         self.counted += PAGE as u64;
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
         add(SMALL_PAGES, 1);
@@ -1541,7 +1654,12 @@ impl State {
         self.index(page, self.small[&page], false);
         self.small.remove(&page);
         self.give(page, 0, 1);
-        t.set_used(t.used().wrapping_sub(PAGE as u64));
+        if s.gpu || !cpu_separate() {
+            t.set_used(t.used().wrapping_sub(PAGE as u64));
+        } else {
+            self.cpu_used = self.cpu_used.saturating_sub(PAGE as u64);
+            CPU_USED.store(self.cpu_used, Relaxed);
+        }
         self.counted = self.counted.saturating_sub(PAGE as u64);
         add(SMALL_EMPTIED, 1);
         // The title's pager unmaps it for both processors.
@@ -1632,21 +1750,28 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> bool {
     // The title's estimate before any hand-out: blocks by their 64 KiB, the
     // slots of the small chunks (4 KiB each, summed in 32 bits) by the 64
     // KiB pages they would fill together.
-    let (mut slots, mut blocks) = (0u32, 0u64);
-    for i in 0..count {
-        let s = size(i);
-        if s.wrapping_add(4095) < 0x10000 {
-            slots = slots.wrapping_add((s.wrapping_add(4095) & 0xF000) as u32);
-        } else {
-            blocks = blocks.wrapping_add(round64k(s));
+    let estimate = |from: usize, to: usize| -> u64 {
+        let (mut slots, mut blocks) = (0u32, 0u64);
+        for i in from..to {
+            let s = size(i);
+            if s.wrapping_add(4095) < 0x10000 {
+                slots = slots.wrapping_add((s.wrapping_add(4095) & 0xF000) as u32);
+            } else {
+                blocks = blocks.wrapping_add(round64k(s));
+            }
         }
-    }
-    let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
+        blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000))
+    };
+    // ViceForge: with the CPU's chunks apart the title's budget weighs the
+    // GPU's (the physical ones, after the virtual), and the CPU's their cap.
+    let separate = cpu_separate();
+    let (cpu_total, total) =
+        if separate { (estimate(0, virtuals), estimate(virtuals, count)) } else { (0, estimate(0, count)) };
     t.settle();
     // As the budget stands before any loan of this map's (for the map, or
     // for a new small page of it): a map refused after them takes them back.
     let before = t.loans();
-    if t.used().wrapping_add(total) > t.budget() && !t.lend(total) {
+    if total != 0 && t.used().wrapping_add(total) > t.budget() && !t.lend(total) {
         t.starve();
         refuse(REFUSED_BUDGET, total);
         return false;
@@ -1657,6 +1782,11 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> bool {
         breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
         return false;
     };
+    if separate && cpu_total != 0 && st.cpu_used.saturating_add(cpu_total) > cpu_cap_bytes() {
+        t.unlend(before);
+        refuse(REFUSED_ROOM, cpu_total);
+        return false;
+    }
     // Every commit of the arena is made under the state's lock, held here.
     let limit_refusals = COMMIT_LIMIT_REFUSALS.load(Relaxed);
     let mut done = 0;
@@ -1707,7 +1837,12 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> bool {
         let s = size(i);
         let gpu = i >= virtuals;
         if s >= BIG {
-            t.set_used(t.used().wrapping_add(round64k(s)));
+            if gpu || !separate {
+                t.set_used(t.used().wrapping_add(round64k(s)));
+            } else {
+                st.cpu_used = st.cpu_used.saturating_add(round64k(s));
+                CPU_USED.store(st.cpu_used, Relaxed);
+            }
             add(if gpu { BLOCKS_GPU } else { BLOCKS_CPU }, 1);
         } else {
             add(if gpu { SLOTS_GPU } else { SLOTS_CPU }, 1);
@@ -1773,7 +1908,12 @@ pub unsafe fn free_map(map: *mut u8) {
         if st.unblock(at, bytes, if gpu { Kind::Gpu } else { Kind::Cpu }, "a map's chunk").is_none() {
             continue;
         }
-        t.set_used(t.used().wrapping_sub(bytes));
+        if gpu || !cpu_separate() {
+            t.set_used(t.used().wrapping_sub(bytes));
+        } else {
+            st.cpu_used = st.cpu_used.saturating_sub(bytes);
+            CPU_USED.store(st.cpu_used, Relaxed);
+        }
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
         if gpu {
             crate::texevents::unmapped(at, bytes as usize);
@@ -2551,13 +2691,20 @@ mod tests {
         assert_eq!(super::lowered_category(mb(1029), cat, mb(3977)) >> 20, 983);
         assert_eq!(super::category_ask(mb(3500), mb(3977), mb(800)), mb(3977));
         assert_eq!(super::category_ask(mb(3000), mb(3977), 0), mb(3000));
-        // 4.0.3: a pool asked for under 3000 MB keeps the categories as for 3800.
-        assert_eq!(super::default_category_extra(mb(3000)), mb(800));
-        assert_eq!(super::default_category_extra(mb(2600)), mb(1200));
-        assert_eq!(super::default_category_extra(mb(3400)), mb(800));
-        let low = super::category_ask(mb(2600), mb(3977), super::default_category_extra(mb(2600)));
-        assert_eq!(low, mb(3800));
-        assert_eq!(super::lowered_category(mb(1029), low, mb(3977)) >> 20, 983);
+        // 4.0.4: with the CPU's chunks apart, 1000 above the GPU's 2250 (3.5.3's 840.9 MB).
+        assert_eq!(super::default_category_extra(true, true), mb(1000));
+        assert_eq!(super::default_category_extra(true, false), mb(800));
+        assert_eq!(super::default_category_extra(false, false), 0);
+        let apart = super::category_ask(mb(2250), mb(3977), super::default_category_extra(true, true));
+        assert_eq!(apart, mb(3250));
+        assert_eq!(super::lowered_category(mb(1029), apart, mb(3977)) >> 20, 840);
+        // The switch and the elastic budget's most.
+        assert!(super::separate_asked(None, true) && !super::separate_asked(None, false));
+        assert!(!super::separate_asked(Some(" 0 "), true) && super::separate_asked(Some("on"), false));
+        assert_eq!(super::elastic_most(mb(2250), mb(3977), mb(8192), true, None), mb(2450));
+        assert_eq!(super::elastic_most(mb(3000), mb(3977), mb(8192), false, None), mb(3977));
+        assert_eq!(super::elastic_most(mb(2250), mb(3977), mb(8192), true, Some(2000)), mb(2250));
+        assert_eq!(super::elastic_most(mb(2250), mb(3977), mb(8192), true, Some(9000)), mb(3977));
         assert_eq!(super::lowered_category(mb(100), mb(3000), mb(3977)) >> 20, 75);
         // The small ones stay.
         for small in [16, 8, 1, 0] {

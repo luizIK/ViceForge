@@ -123,7 +123,7 @@ pub(crate) struct Figures {
 impl Figures {
     /// What the layer aims to stay under: the budget less a thirty-second
     /// of it, at least [`MARGIN_LEAST`] (ViceForge: and at least
-    /// [`margin_floor`] on a card whose budget is 6 to 9 GiB).
+    /// [`margin_floor`] on a card whose budget is 6 to 9 GiB, when asked).
     pub(crate) fn target(&self) -> u64 {
         self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST).max(margin_floor(self.budget, margin_asked())))
     }
@@ -144,9 +144,14 @@ impl Figures {
 const MARGIN_LEAST: u64 = 160 << 20;
 
 /// ViceForge: the least margin between the budget and the target where the
-/// budget is from 6 to 9 GiB (an 8 GB card), `CLANCY_CARD_MARGIN_MB` (`asked`,
-/// 0: none past Clancy 1.9.8's) or by default [`MARGIN_EIGHT_GB`]; none on
-/// another card.
+/// budget is from 6 to 9 GiB (an 8 GB card), `CLANCY_CARD_MARGIN_MB` (`asked`);
+/// by default none past Clancy 1.9.8's, and none on another card.
+///
+/// 4.0.4: off by default. 512 MB by default in 4.0.3 left the card past its
+/// target 95% of a run (the pool's budget could not come down to make room),
+/// and what the layer does past it (cached textures let go, textures moved
+/// between heaps) took the frame's preparation from 5 to 11 ms; the game ran
+/// at 15-18 fps against 21-25. Kept as a knob.
 ///
 /// A thirty-second of an 8 GB card's budget (6816 MB) is 213 MB. With the pool
 /// held at no less than its base and OptiScaler's frame generation on the card,
@@ -163,11 +168,8 @@ fn margin_floor(budget: u64, asked: Option<u64>) -> u64 {
     if !((6u64 << 30)..(9u64 << 30)).contains(&budget) {
         return 0;
     }
-    asked.map_or(MARGIN_EIGHT_GB, |mb| mb.min(4096) << 20)
+    asked.map_or(0, |mb| mb.min(4096) << 20)
 }
-
-/// [`margin_floor`]'s default.
-const MARGIN_EIGHT_GB: u64 = 512 << 20;
 
 /// `CLANCY_CARD_MARGIN_MB`, read once.
 fn margin_asked() -> Option<u64> {
@@ -176,8 +178,7 @@ fn margin_asked() -> Option<u64> {
         let asked = std::env::var("CLANCY_CARD_MARGIN_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         tracing::info!(
             asked_mb = asked,
-            default_mb = MARGIN_EIGHT_GB >> 20,
-            "card memory: the least margin under the budget on a card whose budget is 6 to 9 GiB (CLANCY_CARD_MARGIN_MB; 0: as Clancy 1.9.8)"
+            "card memory: the least margin under the budget on a card whose budget is 6 to 9 GiB (CLANCY_CARD_MARGIN_MB; unset or 0: as Clancy 1.9.8)"
         );
         asked
     })
@@ -1481,17 +1482,18 @@ mod placement_budget_tests {
         assert_eq!(placed.load(Relaxed), 8);
     }
 
-    /// ViceForge 4.0.3's margin on a card whose budget is 6 to 9 GiB.
+    /// ViceForge's margin knob on a card whose budget is 6 to 9 GiB (off by default since 4.0.4).
     #[test]
-    fn an_eight_gb_card_keeps_a_wider_margin() {
+    fn an_eight_gb_card_keeps_a_wider_margin_only_when_asked() {
         let mb = |n: u64| n << 20;
-        // 6816 MB: 213 MB by Clancy 1.9.8's thirty-second, 512 by ViceForge's floor.
-        assert_eq!(super::margin_floor(mb(6816), None), mb(512));
+        // 6816 MB: Clancy 1.9.8's thirty-second (213 MB) unless asked.
+        assert_eq!(super::margin_floor(mb(6816), None), 0);
+        assert_eq!(super::margin_floor(mb(6816), Some(512)), mb(512));
         assert_eq!(super::margin_floor(mb(6816), Some(0)), 0);
         assert_eq!(super::margin_floor(mb(6816), Some(384)), mb(384));
         // A 6 GB card (5226 MB) and a 12 GB one keep Clancy's.
-        assert_eq!(super::margin_floor(mb(5226), None), 0);
-        assert_eq!(super::margin_floor(mb(10900), None), 0);
+        assert_eq!(super::margin_floor(mb(5226), Some(512)), 0);
+        assert_eq!(super::margin_floor(mb(10900), Some(512)), 0);
     }
 
     /// ViceForge's steady pressure: refusals alone raise nothing; the card past
