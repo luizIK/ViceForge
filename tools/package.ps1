@@ -15,6 +15,10 @@
 
   Usage:  cargo build --release -p clancy -p clancy-launcher
           powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Out C:\Games\ViceForge
+          powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Out C:\Games\ViceForge -Zip
+
+  -Zip: also creates ViceForge-<VERSION>.zip and ViceForge-<VERSION>.zip.sha256 beside -Out,
+  ready to upload to GitHub Releases (`luizIK/ViceForge`) for the launcher's auto-updater.
 
   -Approved <folder>: a folder of launchers already shipped and found clean by antivirus
   programs, each named <key>.exe. The key is of the launcher's sources (apps\clancy-launcher,
@@ -25,7 +29,7 @@
   it is found clean. A build of the same sources is not the same file (the crates' version is
   in its symbols), hence the folder.
 #>
-param([Parameter(Mandatory = $true)][string]$Out, [string]$Approved)
+param([Parameter(Mandatory = $true)][string]$Out, [string]$Approved, [switch]$Zip)
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
@@ -128,4 +132,15 @@ Your saves stay in the data\ folder here.
 # The same in Portuguese, UTF-8 with a byte-order mark so Notepad shows its accents.
 $leia = [IO.File]::ReadAllText((Join-Path $repo 'launcher\LEIA-ME.txt'), [Text.Encoding]::UTF8)
 [IO.File]::WriteAllText((Join-Path $Out 'LEIA-ME.txt'), $leia, [Text.UTF8Encoding]::new($true))
+if ($Zip) {
+    $ver = (Get-Content -LiteralPath (Join-Path $repo 'VERSION') -Raw).Trim()
+    $parent = Split-Path -Parent (Resolve-Path -LiteralPath $Out)
+    $zipName = "ViceForge-$ver.zip"
+    $zipPath = Join-Path $parent $zipName
+    if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+    Compress-Archive -Path (Join-Path $Out '*') -DestinationPath $zipPath -CompressionLevel Optimal
+    $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToUpperInvariant()
+    [IO.File]::WriteAllText("$zipPath.sha256", "$hash  $zipName`n", [Text.UTF8Encoding]::new($false))
+    "Release archive: $zipPath ($hash)"
+}
 "Ready: $Out (ViceForge Launcher.exe there offers the DLLs at its first open)"

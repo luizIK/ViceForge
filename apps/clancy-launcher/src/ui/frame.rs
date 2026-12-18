@@ -144,6 +144,9 @@ impl App {
             } else if resp.hovered() {
                 painter.rect_filled(r, CornerRadius::same(9), c::NAV_HOVER);
             }
+            if PAGES[n].0 == "support" && matches!(self.check, Check::New(_)) {
+                painter.circle_filled(pos2(r.right() - 8.0, r.top() + 8.0), 3.5, c::CTA);
+            }
             let font = if sel { tab_font_sel.clone() } else { tab_font_off.clone() };
             let label = self.t(key);
             let lw = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font.clone(), c::TEXT).size().x);

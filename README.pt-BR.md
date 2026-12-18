@@ -14,7 +14,7 @@
 
 ## Principais novidades do ViceForge sobre o Clancy
 
-- **ViceForge Launcher (`ViceForge Launcher.exe`)**: interface própria em tema *Midnight Cyan / Electric Coral*, cartões de telemetria ao vivo (GPU/Driver/ReBAR, Sistema/Tela e Pipeline ativo), rotação automática dos logs de sessão (`logs/history/`), limitador de FPS de saída para Frame Gen e sem links externos de doação/Discord/auto-updater de terceiros.
+- **ViceForge Launcher (`ViceForge Launcher.exe`)**: interface própria em tema *Midnight Cyan / Electric Coral*, cartões de telemetria ao vivo (GPU/Driver/ReBAR, Sistema/Tela e Pipeline ativo), rotação automática dos logs de sessão (`logs/history/`), limitador de FPS de saída para Frame Gen, geração de `.zip` local + abertura direta de issue preenchida no GitHub e atualização automática verificada por SHA-256 direto das Releases de `luizIK/ViceForge`.
 - **MVFG v7 nativo (`2× / 3× / 4×`)**: pipeline próprio de geração de quadros por vetores de movimento (`crates/clancy-gpu/src/mvfg.hlsl`) compatível com **qualquer** placa DirectX 12 Ultimate, com tempo em perspectiva, movimento refinado, redução de artefatos em aceleração atrás de veículos e composição de HUD translúcido (`PASS 7`).
 - **Otimizações para GPUs de 8 GB e redução de spikes**: ajustado em **Ryzen 5 5600 + RX 6600 8 GB** para manter sessões longas estáveis sem despejo de VRAM pelo Windows (WDDM) e sem ciclo de texturas:
   - Orçamento de streaming CPU/GPU separado (`2000–2150 MB` na GPU) preservando o teto da maior categoria em `840,9 MB`.
@@ -63,8 +63,8 @@ cargo build --release -p clancy -p clancy-launcher
 $env:RUSTFLAGS = '-C target-cpu=znver3'
 cargo build --release -p clancy -p clancy-launcher
 
-# Empacotar em uma pasta pronta para jogar
-powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Out C:\Jogos\ViceForge
+# Empacotar em uma pasta pronta para jogar (adicione -Zip para gerar ViceForge-<versão>.zip + .sha256 para Releases do GitHub)
+powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Out C:\Jogos\ViceForge -Zip
 ```
 
 Rodar testes unitários:

@@ -38,10 +38,10 @@ impl App {
     }
 
     pub(super) fn page_tools(&mut self, ui: &mut egui::Ui) {
-        let keys = ["b_open", "b_zip", "b_clear", "b_clear_old", "b_reset", "b_import", "b_tdr_raise", "b_tdr_reset"];
+        let keys = ["b_open", "b_zip", "b_issue", "b_clear", "b_clear_old", "b_report", "b_reset", "b_check", "b_import", "b_tdr_raise", "b_tdr_reset"];
         let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0).fold(120.0, f32::max);
         let layer = self.root.layer.clone();
-        // The game's last crash, with what to try for its kind and the logs zip.
+        // The game's last crash, with what to try for its kind, GitHub issue report, and local logs zip.
         if self.last_crash.as_ref().is_none_or(|(read, _)| read.elapsed() >= std::time::Duration::from_secs(3)) {
             self.last_crash = Some((std::time::Instant::now(), services::last_crash(layer.as_ref())));
         }
@@ -54,11 +54,16 @@ impl App {
                 what = what.chars().take(160).collect::<String>() + "...";
             }
             let note = format!("{when}: {what}\n\n{}", self.t(services::crash_hint(&crash.what)));
-            let mut make_zip = false;
+            let (mut report, mut make_zip) = (false, false);
             card(ui, self.t("t_last_crash"), &note, true, |ui| {
+                report = button(ui, self.t("b_report"), false, bw, 32.0).clicked();
                 make_zip = button(ui, self.t("b_zip"), false, bw, 32.0).clicked();
             });
-            if make_zip {
+            if report {
+                let crash = services::last_crash(layer.as_ref()).unwrap_or(crash);
+                let when = paths::local_time(crash.when);
+                self.report(&crash, &when);
+            } else if make_zip {
                 if let Some(l) = &layer {
                     if services::log_zip(l).is_none() {
                         self.say(self.t("m_no_zip"), Kind::Warning);
@@ -79,6 +84,9 @@ impl App {
             }
         });
         card(ui, self.t("t_zip"), self.t("t_zip_note"), true, |ui| {
+            if button(ui, self.t("b_issue"), false, bw, 32.0).clicked() {
+                act = "issue";
+            }
             if button(ui, self.t("b_zip"), false, bw, 32.0).clicked() {
                 act = "zip";
             }
@@ -140,7 +148,53 @@ impl App {
                 act = "reset";
             }
         });
-        if matches!(act, "logs" | "saves" | "import" | "zip" | "cache") && layer.is_none() {
+        card(ui, self.t("t_page"), self.t("t_page_note"), true, |ui| {
+            if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
+                act = "page";
+            }
+        });
+        let note = format!(
+            "{}{}",
+            fmt(self.t("upd_current"), &[paths::VICEFORGE_VERSION]),
+            match &self.check {
+                Check::Idle => String::new(),
+                Check::Checking(_) => self.t("upd_checking").to_owned(),
+                Check::Latest => self.t("upd_latest").to_owned(),
+                Check::New(r) => fmt(self.t("upd_new"), &[&r.version_text()]),
+                Check::Failed(e) => fmt(self.t("upd_failed"), &[e]),
+                Check::Dev => self.t("upd_dev").to_owned(),
+            }
+        );
+        let upd_label = match &self.check {
+            Check::New(r) => fmt(self.t("b_update"), &[&r.version_text()]),
+            _ => self.t("b_check").to_owned(),
+        };
+        let can = !matches!(self.check, Check::Dev | Check::Checking(_)) && self.task.is_none();
+        card(ui, self.t("t_update"), &note, true, |ui| {
+            ui.add_enabled_ui(can, |ui| {
+                if button(ui, &upd_label, false, bw, 32.0).clicked() {
+                    act = "update";
+                }
+            });
+            if let Check::New(r) = &self.check
+                && button(ui, self.t("b_notes"), false, bw, 32.0).clicked()
+            {
+                paths::open(&r.notes_url());
+            }
+        });
+        self.toggle_card(ui, "update_check", "upd_auto", "upd_auto_note", true);
+        let tests_were = self.s.on("update_tests");
+        self.toggle_card(ui, "update_tests", "upd_tests", "upd_tests_note", true);
+        if tests_were != self.s.on("update_tests") && self.task.is_none() && !matches!(self.check, Check::Dev) {
+            self.start_check();
+        }
+        if let Some(task) = &self.task
+            && let Work::Update(_) = task.work
+        {
+            let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
+            banner(ui, &format!("… {p}"), false);
+        }
+        if matches!(act, "logs" | "saves" | "import" | "zip" | "issue" | "cache") && layer.is_none() {
             self.say(self.t("m_no_layer"), Kind::Warning);
             return;
         }
@@ -159,6 +213,7 @@ impl App {
                     self.say(self.t("m_no_zip"), Kind::Warning);
                 }
             }
+            "issue" => self.open_issue(),
             "cache_old" => {
                 if let Some(z) = &self.cache_sizes {
                     let ask = fmt(self.t("m_cache_old_ask"), &[&cachesize::gb(z.old_mb, self.comma())]);
@@ -203,7 +258,9 @@ impl App {
                 }
             }
             "reset" => self.ask(self.t("m_reset"), Kind::Question, Then::Reset),
+            "page" => paths::open(paths::REPO_URL),
             "prepare" => self.prepare_shaders(),
+            "update" => self.on_update(),
             _ => {}
         }
     }

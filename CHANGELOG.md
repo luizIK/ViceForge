@@ -1,11 +1,12 @@
 # ViceForge — histórico de versões
 
-Base atual (4.0.6): Clancy 1.9.8 (GPL-3.0-or-later; origem em NOTICE) com as mudanças do ViceForge por cima (rebase), compilado do código-fonte com `-C target-cpu=znver3` (ramo `viceforge-4.0` do código-fonte; o código vem em `fonte/viceforge-4.0.bundle`), MVFG v2+v4+v5+v6+v7 nativo em `crates/clancy-gpu/src/mvfg.hlsl` e launcher próprio ViceForge; opcional: OptiScaler v10 + FixFel + MFG Unlocker no lugar do frame gen do ViceForge (`optiscaler-ligar.cmd`) e no VODKA (`optiscaler-vodka-ligar.cmd`). Instalar: `atualizar-para-4.0.cmd`; recompilar: `tools\compilar-clancy.cmd`; voltar: `voltar-para-3.5.3.cmd`. Versões 3.0–3.5.3 usavam base Clancy 1.9.1; 1.0–2.7, Clancy 1.7.8.
+Base atual (4.0.7): Clancy 1.9.8 (GPL-3.0-or-later; origem em NOTICE) com as mudanças do ViceForge por cima (rebase), compilado do código-fonte com `-C target-cpu=znver3` (ramo `main` em `luizIK/ViceForge`), MVFG v2+v4+v5+v6+v7 nativo em `crates/clancy-gpu/src/mvfg.hlsl` e launcher próprio ViceForge com envio de issues/logs e auto-updater via GitHub Releases; opcional: OptiScaler v10 + FixFel + MFG Unlocker no lugar do frame gen do ViceForge (`optiscaler-ligar.cmd`) e no VODKA (`optiscaler-vodka-ligar.cmd`). Instalar: `atualizar-para-4.0.cmd`; recompilar: `tools\compilar-clancy.cmd`; voltar: `voltar-para-3.5.3.cmd`. Versões 3.0–3.5.3 usavam base Clancy 1.9.1; 1.0–2.7, Clancy 1.7.8.
 
 SHA-256 dos binários:
 
 | Arquivo | Base / Patch | SHA-256 |
 |---|---|---|
+| ViceForge Launcher.exe (4.0.7) | ViceForge Launcher 4.0.7 (issue preenchida + zip local e auto-updater via `luizIK/ViceForge` Releases com SHA-256) | 9f17eae87b322f4b94aeaf460e8538d7b7aaf4bbbe7a2a888fdfc7757de94ce0 |
 | bin/clancy.exe (4.0.6) | Clancy 1.9.8 + ViceForge 4.0.6 (teto VRAM 2000–2150 MB sem ciclo de texturas, RT BLAS/texheap adaptativos sob pressão, sem F8/mvfgdump) | 02fd1ffe405f8a3b2aa35c3fe32fddefa45c8a39c3dff1d8fe138eed4081d2aa |
 | ViceForge Launcher.exe (4.0.6) | ViceForge Launcher 4.0.6 (identidade própria, sem Discord/PIX/Ko-fi/apoiadores/auto-updater, ícone `.ico` ViceForge) | c36dc9c2e430d91aac804cbc992f144ab632153e44cd2242f060d1d54f3c441c |
 | bin/clancy.exe (4.0.5) | Clancy 1.9.8 + ViceForge 4.0.5 (anti-spikes: texheap por frame/backoff, pool L0 em heaps compartilhados, compactação RT BLAS limitada) | 4d434425974ab2618f77bc88efddd4466553ddb64ca2cc1d34619d5a8c3cf03b |
@@ -21,6 +22,18 @@ SHA-256 dos binários:
 | clancy-mvfg-v3.exe | patches/mvfg-v3.hlsl | f3a65d17d8b011d7b4f396d5284196498fdd64e1a8e5241469fcce8383ab7f33 |
 | clancy-mvfg-v4.exe | patches/mvfg-v4.hlsl | ade2dbbc6160e5dd90f11182a0dc2d1fc13494748e08d3db1778e952c5a94cb5 |
 | clancy-mvfg-v5.exe | patches/mvfg-v5.hlsl | a3d4ff749c7a868b6ac6514e9f35ebd07fe683eeff0d1342fd7efffee6be4838 |
+
+## 4.0.7 — 18/12/2026
+Integração oficial do **ViceForge Launcher** com o repositório GitHub **`https://github.com/luizIK/ViceForge`**:
+- **Envio de logs e issues para o GitHub mantendo o `.zip` local (`services.rs`, `ui/page_tools.rs`, `ui/mod.rs`)**:
+  - Em **Suporte > Logs e arquivos**, o card agora traz dois botões lado a lado: **Gerar zip** (somente local, sem usuário do Windows) e **Abrir issue** (gera o `.zip`, mostra no Explorer e abre uma issue preenchida em `luizIK/ViceForge/issues/new` com versão do ViceForge, GPU/VRAM, RAM e stack de upscaler/Frame Gen).
+  - O card **Último crash** também oferece **Relatar no GitHub** e **Gerar zip**, e o aviso de crash ao abrir volta a abrir o relato já preenchido no repositório do ViceForge.
+- **Atualizador automático via Releases do GitHub (`update.rs`, `paths.rs`, `main.rs`, `ui/`)**:
+  - Verifica e baixa releases oficiais (`ViceForge-<versão>.zip` + `.sha256`) em `luizIK/ViceForge/releases`, confere o SHA-256 antes de substituir qualquer arquivo, preserva `data`, `cache`, `logs`, `backups`, `launcher.ini` e DLLs de terceiros, e reabre o `ViceForge Launcher.exe` automaticamente.
+  - Banner de atualização disponível no **Início**, indicador visual na aba **Suporte**, botão **Procurar agora / Atualizar**, link **Ver notas da versão**, chaves **Procurar atualizações ao abrir** (`update_check = on` por padrão) e **Versões de teste** (`-test.N`), link **ViceForge no GitHub**, e CLI `--update`.
+  - Tratamento limpo quando ainda não há release publicada no repositório (sem exibir erro `404`).
+- **Empacotamento de release (`tools/package.ps1 -Zip`)**: adicionado o parâmetro `-Zip` para gerar `ViceForge-<versão>.zip` e `ViceForge-<versão>.zip.sha256` prontos para publicar em GitHub Releases.
+- **Validação**: `cargo test -p clancy-launcher` (`106 passed, 0 failed`), zero avisos de compilação, `--dry-run` `EXIT=0` e `--update` testado contra `luizIK/ViceForge`.
 
 ## 4.0.6 — 18/12/2026
 Base: log da sessão longa de 78 min no 4.0.5 (`logs\play.log`, 927 intervalos). Nos primeiros 29 min o 4.0.5 cortou o jitter quadro-a-quadro `d95` em **-41%** (`10,1 → 6,0 ms`), `Prep` em **-16%** e `texheap no_room` em **-91%/min**; a partir do minuto 30 (`12:22:45`), o crescimento de `noPool` (+238 MB / 8.314 pipelines), o aperto de `-150 MB` no orçamento DXGI do Windows (`6.966 → 6.816 MB`), o pico de ray tracing (`912 MB` sob teto fixo de 32 BLAS) e `streamed textures` (`1.263–1.421 MB`) causaram 65 intervalos acima do orçamento e 5 avisos de despejo de VRAM pelo WDDM (`GpuWait` 21 ms, queda de `22,8 → 17,0 fps`). Backup prévio criado via `tools\backup-git.ps1` (`v4.0.5` / `viceforge-4.0.5`).

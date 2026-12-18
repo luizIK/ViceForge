@@ -1,5 +1,6 @@
-//! The launcher's other services: the last crash, the logs' zip, the saves of an install folder
-//! beside this one, the shader cache, NVIDIA's shader heap.
+//! The launcher's other services: the last crash and GitHub issue links (`luizIK/ViceForge`),
+//! the logs' zip, the saves of an install folder beside this one, the shader cache, NVIDIA's
+//! shader heap.
 
 use std::path::{Path, PathBuf};
 
@@ -121,9 +122,34 @@ fn newest_in(text: &str, build: &str) -> Option<Crash> {
     best
 }
 
+/// `text` percent-encoded as .NET's `Uri.EscapeDataString` does (unreserved characters kept).
+pub fn escape(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The most bytes (UTF-8) of a crash's line the report's body quotes so the GitHub URL stays well
+/// under GitHub's ~8 KB request limit. The whole line stays in `crashes.log` inside the zip.
+const QUOTED_MOST: usize = 1200;
+
+/// `what` cut to [`QUOTED_MOST`] bytes at a character boundary, noted where cut.
+fn quoted(what: &str) -> String {
+    if what.len() <= QUOTED_MOST {
+        return what.to_owned();
+    }
+    let end = what.char_indices().map(|(i, c)| i + c.len_utf8()).take_while(|&e| e <= QUOTED_MOST).last().unwrap_or(0);
+    format!("{} [...] (cut here; the whole line is in crashes.log in the zip)", &what[..end])
+}
+
 /// What a game ran with: the upscaler (with its version and mode) and the frame generation,
 /// as the last run's choices and `play.log` give them.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Stack {
     /// `FSR 4.1.2 quality`, `DLSS 310.9.16 balanced`, or `off (the game's own)`; empty: not known.
@@ -132,11 +158,13 @@ pub struct Stack {
     pub frame_generation: String,
 }
 
+/// The most characters of each of the [`Stack`]'s fields the issue body quotes.
+const STACK_MOST: usize = 60;
+
 /// The versions a run's `play.log` says its upscaler and frame generation ran as: FSR's upscaler
 /// (`runs="4.1.2"` of its context's line), FSR's frame generation (`version=3.1.6` of its
 /// context's line) and Intel's (`version="1.3.1"` of the line of its swap chain). The last of
 /// each, where a run made more than one.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LogVersions {
     pub fsr: Option<String>,
@@ -145,7 +173,6 @@ pub struct LogVersions {
 }
 
 /// The value of the field `name` (`name="x"` or `name=x`) in a log line; none for `?` and `none`.
-#[allow(dead_code)]
 fn field(line: &str, name: &str) -> Option<String> {
     let rest = &line[line.find(&format!(" {name}="))? + name.len() + 2..];
     let value = match rest.strip_prefix('"') {
@@ -156,7 +183,6 @@ fn field(line: &str, name: &str) -> Option<String> {
 }
 
 /// A log line without its colour escapes.
-#[allow(dead_code)]
 fn plain(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars();
@@ -175,7 +201,6 @@ fn plain(line: &str) -> String {
 }
 
 /// [`LogVersions`] from a `play.log`'s text.
-#[allow(dead_code)]
 pub fn log_versions(log: &str) -> LogVersions {
     let mut found = LogVersions::default();
     for line in log.lines() {
@@ -192,6 +217,61 @@ pub fn log_versions(log: &str) -> LogVersions {
         }
     }
     found
+}
+
+/// The start of the last game's `play.log` (a log of tens of MB is not read whole: the lines of
+/// versions come when the upscaler and the frame generation are made).
+pub fn play_log(layer: &Layer) -> String {
+    use std::io::Read;
+    const MOST: u64 = 24 << 20;
+    let Ok(file) = std::fs::File::open(layer.home.join("logs").join("play.log")) else { return String::new() };
+    let mut bytes = Vec::new();
+    let _ = file.take(MOST).read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn stack_lines(stack: &Stack) -> String {
+    [("Upscaler", &stack.upscaler), ("Frame generation", &stack.frame_generation)]
+        .into_iter()
+        .filter(|(_, v)| !v.trim().is_empty())
+        .map(|(k, v)| format!("**{k}** {}\n", v.trim().chars().take(STACK_MOST).collect::<String>()))
+        .collect()
+}
+
+/// Pre-filled GitHub issue URL on `luizIK/ViceForge` for a crash report.
+pub fn report_url(crash: &Crash, gpu: &str, vram_gb: f64, ram_gb: f64, stack: &Stack, when: &str, zip: Option<&Path>) -> String {
+    let mut what = crash.what.clone();
+    let stripped = what.trim_start();
+    if stripped.len() >= 7 && stripped[..7].eq_ignore_ascii_case("clancy:") {
+        what = stripped[7..].trim_start().to_owned();
+    }
+    let title: String = format!("Crash: {what}").chars().take(120).collect();
+    let zip_name = zip.and_then(|z| z.file_name()).map_or_else(|| "from the logs folder".to_owned(), |n| n.to_string_lossy().into_owned());
+    let version = match crash.build.as_deref() {
+        Some(build) => format!("v{} (runtime {build})", crate::paths::VICEFORGE_VERSION),
+        None => format!("v{}", crate::paths::VICEFORGE_VERSION),
+    };
+    let stack_lines = stack_lines(stack);
+    let body = format!(
+        "**ViceForge** {version}\n**GPU** {gpu} ({:.0} GB)\n**RAM** {:.0} GB\n{stack_lines}**When** {when}\n\n```\n{}\n```\n\nWhat was happening in the game / O que estava acontecendo no jogo:\n\n(Drag the logs zip `{zip_name}` here / Arraste o zip `{zip_name}` aqui.)\n\n> ViceForge never asks you to paste commands into PowerShell: a comment with `iex (irm ...)` or similar is a password stealer, do not run it. / O ViceForge nunca pede para colar comandos no PowerShell: um comentário com `iex (irm ...)` ou parecido rouba senhas, não rode.\n",
+        vram_gb.round(),
+        ram_gb.round(),
+        quoted(&crash.what)
+    );
+    format!("{}/issues/new?title={}&body={}", crate::paths::REPO_URL, escape(&title), escape(&body))
+}
+
+/// Pre-filled GitHub issue URL on `luizIK/ViceForge` for sending logs manually (bug/performance report).
+pub fn issue_url(gpu: &str, vram_gb: f64, ram_gb: f64, stack: &Stack, zip: Option<&Path>) -> String {
+    let zip_name = zip.and_then(|z| z.file_name()).map_or_else(|| "from the logs folder".to_owned(), |n| n.to_string_lossy().into_owned());
+    let stack_lines = stack_lines(stack);
+    let body = format!(
+        "**ViceForge** v{}\n**GPU** {gpu} ({:.0} GB)\n**RAM** {:.0} GB\n{stack_lines}\nDescribe the issue / Descreva o problema:\n\n(Drag the logs zip `{zip_name}` here / Arraste o zip `{zip_name}` aqui.)\n\n> ViceForge never asks you to paste commands into PowerShell: a comment with `iex (irm ...)` or similar is a password stealer, do not run it. / O ViceForge nunca pede para colar comandos no PowerShell: um comentário com `iex (irm ...)` ou parecido rouba senhas, não rode.\n",
+        crate::paths::VICEFORGE_VERSION,
+        vram_gb.round(),
+        ram_gb.round(),
+    );
+    format!("{}/issues/new?title={}&body={}", crate::paths::REPO_URL, escape("Issue / Logs: "), escape(&body))
 }
 
 /// The logs' zip (`clancy.exe zip-logs`), the newest in `logs`; shown in Explorer.
@@ -377,6 +457,46 @@ mod tests {
         assert!(named("v1.9.8").is_of("v1.9.8") && named("v1.9.8-amd").is_of("v1.9.8"));
         assert!(!named("v1.9.80").is_of("v1.9.8") && !named("v1.9.7").is_of("v1.9.8"));
         assert!(!Crash { build: None, ..named("") }.is_of("v1.9.8"));
+    }
+
+    #[test]
+    fn the_report_and_issue_addresses_point_to_viceforge() {
+        let c = Crash { when: 0, what: "clancy: unhandled exception 0x80000003".into(), build: Some("v1.9.8".into()) };
+        let url = report_url(&c, "AMD Radeon RX 6600", 8.0, 31.8, &Stack::default(), "18/12/2026 12:00", Some(Path::new("C:\\x\\clancy-logs-1.zip")));
+        assert!(url.starts_with("https://github.com/luizIK/ViceForge/issues/new?title=Crash%3A%20unhandled%20exception%200x80000003&body="));
+        assert!(url.contains("%2A%2AGPU%2A%2A%20AMD%20Radeon%20RX%206600%20%288%20GB%29"));
+        assert!(url.contains("clancy-logs-1.zip"));
+        assert!(url.contains("%2A%2AViceForge%2A%2A%20v"));
+        assert_eq!(escape("a b~é"), "a%20b~%C3%A9");
+
+        let manual = issue_url("AMD Radeon RX 6600", 8.0, 32.0, &Stack { upscaler: "FSR 3.1 quality".into(), frame_generation: "MVFG 3x".into() }, Some(Path::new("C:\\x\\logs.zip")));
+        assert!(manual.starts_with("https://github.com/luizIK/ViceForge/issues/new?title="));
+        assert!(manual.contains("logs.zip"));
+        assert!(manual.contains(&escape("**Upscaler** FSR 3.1 quality\n**Frame generation** MVFG 3x\n")));
+    }
+
+    #[test]
+    fn a_long_crash_line_is_cut_so_the_address_stays_short_enough() {
+        let what = format!("clancy: host GPU failure: device removed; page fault at 0x426fb0000; {}", "рамка é 设备; ".repeat(800));
+        let c = Crash { when: 0, what, build: None };
+        let url = report_url(&c, "AMD Radeon RX 6600", 8.0, 32.0, &Stack::default(), "18/12/2026 14:00", None);
+        assert!(url.len() < 7000, "{}", url.len());
+        assert!(url.contains("crashes.log"));
+        let short = Crash { when: 0, what: "clancy: unhandled exception 0x80000003".into(), build: None };
+        assert_eq!(quoted(&short.what), short.what);
+    }
+
+    #[test]
+    fn the_report_says_the_upscaler_and_the_frame_generation_where_they_are_known() {
+        let c = Crash { when: 0, what: "clancy: host GPU failure: device removed".into(), build: Some("v1.9.8".into()) };
+        let stack = Stack { upscaler: "FSR 4.1.2 quality".into(), frame_generation: "XeSS 2x (1.3.1)".into() };
+        let url = report_url(&c, "AMD Radeon RX 6600", 8.0, 32.0, &stack, "18/12/2026 12:00", None);
+        assert!(url.contains(&escape("**Upscaler** FSR 4.1.2 quality\n**Frame generation** XeSS 2x (1.3.1)\n**When**")), "{url}");
+        let url = report_url(&c, "AMD Radeon RX 6600", 8.0, 32.0, &Stack::default(), "18/12/2026 12:00", None);
+        assert!(!url.contains("Upscaler") && !url.contains("Frame%20generation"), "{url}");
+        let long = Stack { upscaler: "x".repeat(500), frame_generation: "off".into() };
+        let url = report_url(&c, "AMD Radeon RX 6600", 8.0, 32.0, &long, "18/12/2026 12:00", None);
+        assert!(url.contains(&format!("{}%0A", "x".repeat(STACK_MOST))) && !url.contains(&"x".repeat(STACK_MOST + 1)), "{url}");
     }
 
     #[test]

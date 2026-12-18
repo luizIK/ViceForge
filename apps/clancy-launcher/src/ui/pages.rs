@@ -37,8 +37,11 @@ impl App {
                         ui.label(RichText::new(format!("VICEFORGE {}", paths::VICEFORGE_VERSION)).font(small()).color(c::ACCENT));
                     });
             });
-            let sub = fmt(self.t("hero_sub"), &[paths::VICEFORGE_VERSION]);
-            ui.label(RichText::new(sub).font(desc()).color(c::SUB));
+            let sub = match &self.check {
+                Check::New(r) => fmt(self.t("upd_banner"), &[&r.version_text()]),
+                _ => fmt(self.t("hero_sub"), &[paths::VICEFORGE_VERSION]),
+            };
+            ui.label(RichText::new(sub).font(desc()).color(if matches!(self.check, Check::New(_)) { c::CTA } else { c::SUB }));
             ui.add_space(14.0);
             self.telemetry_cards(ui);
             ui.add_space(12.0);

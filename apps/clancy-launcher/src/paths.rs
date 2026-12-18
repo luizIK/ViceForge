@@ -4,7 +4,13 @@
 
 use std::path::{Path, PathBuf};
 
-pub const VICEFORGE_VERSION: &str = "4.0.6";
+pub const VICEFORGE_VERSION: &str = "4.0.7";
+pub const REPO_URL: &str = "https://github.com/luizIK/ViceForge";
+pub const RELEASE_LATEST: &str = "https://github.com/luizIK/ViceForge/releases/latest";
+pub const RELEASE_API: &str = "https://api.github.com/repos/luizIK/ViceForge/releases/latest";
+/// The last 30 releases and pre-releases (the test channel).
+pub const RELEASES_API: &str = "https://api.github.com/repos/luizIK/ViceForge/releases?per_page=30";
+pub const RELEASE_DOWNLOAD: &str = "https://github.com/luizIK/ViceForge/releases/download";
 pub const AGILITY_PAGE: &str = "https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2";
 pub const FSR_PAGE: &str = "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/main/Kits/FidelityFX/signedbin";
 pub const DLSS_PAGE: &str = "https://github.com/NVIDIA/DLSS";
@@ -12,6 +18,9 @@ pub const STREAMLINE_PAGE: &str = "https://github.com/NVIDIA-RTX/Streamline/rele
 pub const SDL_PAGE: &str = "https://github.com/libsdl-org/SDL/releases/tag/release-3.4.22";
 pub const XESS_PAGE: &str = "https://github.com/intel/xess/releases/tag/v3.0.2";
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
+/// The launcher's own file name in a packaged folder (not `clancy.exe`: a process of that name
+/// is the game to [`game_running`]).
+pub const LAUNCHER_EXE: &str = "ViceForge Launcher.exe";
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()

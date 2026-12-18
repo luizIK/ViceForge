@@ -161,7 +161,6 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
 /// words of [`crate::services::Stack`]: what the layer is asked for after the fallbacks (DLSS with
 /// no DLSS here is FSR; Intel's frame generation not got is off), with the versions `log` (the
 /// last run's `play.log`) says, or the one the choice names.
-#[allow(dead_code)]
 pub fn stack_of(s: &Settings, layer: Option<&Layer>, nvidia: bool, log: &str) -> crate::services::Stack {
     let (file, _) = menu_choices_on(s, layer, nvidia);
     let get = |key: &str| file.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_str());

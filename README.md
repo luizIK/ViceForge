@@ -14,7 +14,7 @@
 
 ## What ViceForge adds over upstream Clancy
 
-- **ViceForge Launcher (`ViceForge Launcher.exe`)**: redesigned Midnight Cyan / Electric Coral native desktop launcher with live hardware & pipeline telemetry, automatic session log rotation (`logs/history/`), output FPS cap control, and zero external donor/Discord/upstream-updater clutter.
+- **ViceForge Launcher (`ViceForge Launcher.exe`)**: redesigned Midnight Cyan / Electric Coral native desktop launcher with live hardware & pipeline telemetry, automatic session log rotation (`logs/history/`), output FPS cap control, one-click local logs `.zip` + pre-filled GitHub issue reporting, and SHA-256 verified auto-updates directly from `luizIK/ViceForge` GitHub Releases.
 - **Native MVFG v7 Frame Generation (`2× / 3× / 4×`)**: custom compute frame-generation pipeline (`crates/clancy-gpu/src/mvfg.hlsl`) that works on **any** DirectX 12 Ultimate GPU, featuring perspective-correct motion timing, refined vector resolve, anti-artifact acceleration handling behind vehicles, and translucent HUD-less interface compositing (`PASS 7`).
 - **8 GB VRAM & Anti-Spike Engine**: tuned specifically to keep 8 GB cards (such as AMD Radeon RX 6600) smooth in multi-hour sessions without WDDM VRAM eviction or texture cycling:
   - Separated CPU/GPU streaming pool (`2000–2150 MB` GPU cap) with preserved streaming category budgets (`840.9 MB` largest category).
@@ -63,8 +63,8 @@ cargo build --release -p clancy -p clancy-launcher
 $env:RUSTFLAGS = '-C target-cpu=znver3'
 cargo build --release -p clancy -p clancy-launcher
 
-# Package into a ready-to-play folder
-powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Out C:\Games\ViceForge
+# Package into a ready-to-play folder (add -Zip to generate ViceForge-<version>.zip + .sha256 for GitHub Releases)
+powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Out C:\Games\ViceForge -Zip
 ```
 
 Run unit tests:

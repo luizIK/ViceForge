@@ -85,7 +85,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("last_tab", "game"),
     ("nv_heap", "ask"),
     ("nv_heap_crash", "0"),
-    ("update_check", "off"),
+    ("update_check", "on"),
     ("update_tests", "off"),
     ("saves_import", "ask"),
     ("crash_seen", "0"),
@@ -280,7 +280,7 @@ mod tests {
     fn output_fps_and_update_check_defaults_round_trip() {
         let mut s = Settings::default();
         assert_eq!(s.get("output_fps"), "off");
-        assert_eq!(s.get("update_check"), "off");
+        assert_eq!(s.get("update_check"), "on");
         s.set("output_fps", "30");
         assert_eq!(Settings::parse(&s.text()).get("output_fps"), "30");
     }
