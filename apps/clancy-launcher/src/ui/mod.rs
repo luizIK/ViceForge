@@ -14,8 +14,8 @@ use crate::paths::{self, Ask, GameExe, Kind, Root};
 use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
-use crate::update::{self, Progress, Release};
-use crate::{cachesize, keymap, nativekeys, deps, donors, mods, optiscaler, options, play, services};
+use crate::update::Progress;
+use crate::{cachesize, keymap, nativekeys, deps, mods, optiscaler, options, play, services};
 
 mod brand;
 mod theme;
@@ -44,18 +44,8 @@ const PAGES: [(&str, &str, char); 5] = [
     ("support", "tab_support", '\u{E90F}'),
 ];
 
-enum Check {
-    Idle,
-    Checking(Receiver<Result<Option<Release>, String>>),
-    Latest,
-    New(Release),
-    Failed(String),
-    Dev,
-}
-
 enum Work {
     Deps(Vec<deps::Set>),
-    Update(Release),
     /// The shader cache's contents moved from the first folder into the second.
     MoveCache(PathBuf, PathBuf),
     /// OptiScaler (or MFG Unlocker) installed in `bin`; NVIDIA Streamline fetched first (`true`).
@@ -84,8 +74,8 @@ enum Then {
     /// The title's data copied from the folder used before into the one chosen for it, which
     /// has none (the Tools page's data folder).
     CopyData(PathBuf, PathBuf),
-    /// The last crash, reported (its crash and its time as shown).
-    Report(services::Crash, String),
+    /// Build a local logs zip and reveal it in Explorer (after a crash notice).
+    ZipLogs,
     /// The suggestion's changes, applied: the launcher's, then the game's own options.
     Reco(Vec<(&'static str, String)>, Vec<(&'static str, String)>),
     /// A Graphics profile: the launcher's changes, and the game's own options.
@@ -98,7 +88,6 @@ enum Then {
     EndOnly(Vec<u32>),
     /// NVIDIA's shader heap: its file shown (true) or declined; then PLAY goes on.
     NvHeap(bool),
-    Update(Release),
     /// The shader cache's folder emptied.
     ClearCache(PathBuf),
     /// The pipeline folders of other drivers or cards removed.
@@ -110,8 +99,6 @@ enum Then {
     /// The shader cache's contents moved to the folder just chosen.
     MoveCache(PathBuf, PathBuf),
     Reset,
-    /// The new launcher opened, this one closed (after an update).
-    Relaunch,
     /// Windows' Performance Options opened (its Advanced tab has the page file).
     VirtualMemory,
     /// OptiScaler (or MFG Unlocker) downloaded and installed (the Mods page).
@@ -155,7 +142,6 @@ pub struct App {
     hw_rx: Option<Receiver<Hardware>>,
     page: usize,
     frames: u32,
-    check: Check,
     task: Option<Task>,
     reco_pending_first: bool,
     lang_arg: Option<String>,
@@ -182,11 +168,6 @@ pub struct App {
     /// few seconds old, as the game may have crashed since the page was first shown (#1163: the
     /// report of a crash of the day before was opened with five newer ones in the log).
     last_crash: Option<(std::time::Instant, Option<services::Crash>)>,
-    /// The supporters' running line of the side bar (empty: none to show), and the list being
-    /// fetched (on a thread of its own, once, beside the update check).
-    donors: (Vec<donors::Donor>, Option<Receiver<Vec<donors::Donor>>>),
-    /// The side bar's top supporters were clicked: Support scrolls to its supporters' list.
-    scroll_to_donors: bool,
     /// The game started to prepare its shaders (Tools), while it runs, and when it started.
     preparing: Option<(std::process::Child, std::time::Instant)>,
     /// The native keyboard and mouse controls were set up once by themselves this session (or
@@ -243,7 +224,6 @@ impl App {
         std::thread::spawn(move || {
             let _ = tx.send(system::hardware(layer.as_ref()));
         });
-        let check = if !root.packaged { Check::Dev } else { Check::Idle };
         let mut app = App {
             saved: s.clone(),
             s,
@@ -254,7 +234,6 @@ impl App {
             hw_rx: Some(rx),
             page,
             frames: 0,
-            check,
             task: None,
             reco_pending_first: first_open,
             lang_arg,
@@ -267,8 +246,6 @@ impl App {
             running: (None, Vec::new()),
             tdr: (None, None),
             last_crash: None,
-            donors: (Vec::new(), None),
-            scroll_to_donors: false,
             preparing: None,
             keys_tried: false,
             cache_sizes: None,
@@ -450,7 +427,13 @@ impl App {
             Then::Saves(Some(folder)) => self.import_saves(&folder),
             Then::ImportSaves(from) => self.replace_saves(&from),
             Then::CopyData(from, to) => self.copy_data(&from, &to),
-            Then::Report(crash, when) => self.report(&crash, &when),
+            Then::ZipLogs => {
+                if let Some(layer) = self.root.layer.clone()
+                    && services::log_zip(&layer).is_none()
+                {
+                    self.say(self.t("m_no_zip"), Kind::Warning);
+                }
+            }
             Then::Reco(changes, game) => {
                 for (k, v) in changes {
                     self.s.set(k, v);
@@ -511,13 +494,6 @@ impl App {
                 }
                 self.play(ctx, 5);
             }
-            Then::Update(rel) => {
-                if paths::game_running() {
-                    self.say(fmt(self.t("m_update_bad"), &[self.t("m_close_game")]), Kind::Warning);
-                } else {
-                    self.start_task(Work::Update(rel));
-                }
-            }
             Then::ClearCache(dir) => {
                 services::clear_cache(&dir);
                 self.cache_sizes = None;
@@ -569,12 +545,6 @@ impl App {
                     self.start_task(Work::OptiScaler(part, streamline));
                 }
             }
-            Then::Relaunch => {
-                let _ = self.s.save(&self.root.ini());
-                self.saved = self.s.clone();
-                let _ = std::process::Command::new(self.root.dir.join(paths::LAUNCHER_EXE)).current_dir(&self.root.dir).spawn();
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
         }
     }
 
@@ -591,27 +561,12 @@ impl App {
         layer.is_some() && play::has_agility(layer) && self.game_state() == GameExe::Ok
     }
 
-    fn start_check(&mut self) {
-        if !self.root.packaged {
-            self.check = Check::Dev;
-            return;
-        }
-        let (tx, rx) = channel();
-        let tests = self.s.on("update_tests");
-        std::thread::spawn(move || {
-            let r = if tests { update::latest_with_tests() } else { update::latest() };
-            let _ = tx.send(r.map_err(|e| e.to_string()));
-        });
-        self.check = Check::Checking(rx);
-    }
-
     /// The work of the first frames: the window's title bar, the saves of a folder beside, the
-    /// last crash, the update check.
+    /// last crash.
     fn first_frames(&mut self, ctx: &egui::Context) {
         self.frames += 1;
         if self.frames == 2 {
             dark_title_bar();
-            update::tidy(&self.root);
         }
         if self.frames != 3 {
             return;
@@ -619,14 +574,6 @@ impl App {
         self.offer_deps();
         self.offer_saves();
         self.offer_crash();
-        if self.s.get("update_check") == "on" {
-            self.start_check();
-            let (tx, rx) = channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(donors::fetch().unwrap_or_default());
-            });
-            self.donors.1 = Some(rx);
-        }
         ctx.request_repaint();
     }
 
@@ -755,19 +702,7 @@ impl App {
         }
         let when = paths::local_time(crash.when);
         let ask = format!("{}\n\n{}", fmt(self.t("m_crash_found"), &[&when, &what]), self.t(services::crash_hint(&crash.what)));
-        self.ask(ask, Kind::Warning, Then::Report(crash, when));
-    }
-
-    fn report(&mut self, crash: &services::Crash, when: &str) {
-        let Some(layer) = self.root.layer.clone() else { return };
-        let zip = services::log_zip(&layer);
-        if zip.is_none() {
-            self.say(self.t("m_no_zip"), Kind::Warning);
-        }
-        let hw = self.hw.clone().unwrap_or_else(|| system::hardware(Some(&layer)));
-        let stack = play::stack_of(&self.s, Some(&layer), self.has_nvidia, &services::play_log(&layer));
-        let url = services::report_url(crash, &hw.gpu, hw.vram_gb, hw.ram_gb, &stack, when, zip.as_deref());
-        paths::open(&url);
+        self.ask(ask, Kind::Warning, Then::ZipLogs);
     }
 
     /// The suggestion against the choices now; applied if the player says so. `first`: the
@@ -1318,7 +1253,6 @@ impl App {
         let progress: Progress = Arc::new(Mutex::new(String::new()));
         let (tx, rx) = channel();
         let p = progress.clone();
-        let root = self.root.clone();
         // Said after a download that never reached its server (a network or provider blocking it).
         let blocked = self.t("m_net_blocked").to_owned();
         let told = move |e: anyhow::Error| if clancy_net::unreachable(&e) { format!("{e:#}\n\n{blocked}") } else { format!("{e:#}") };
@@ -1338,12 +1272,6 @@ impl App {
                         }
                     }
                     let _ = tx.send(Ok(lines));
-                });
-            }
-            Work::Update(release) => {
-                let release = release.clone();
-                std::thread::spawn(move || {
-                    let _ = tx.send(update::install(&root, &release, &p).map(|()| Vec::new()).map_err(told));
                 });
             }
             Work::MoveCache(from, to) => {
@@ -1441,11 +1369,6 @@ impl App {
                 self.say(fmt(self.t("m_prepare_failed"), &[&code]), Kind::Warning);
             }
         }
-        if let Some(rx) = &self.donors.1
-            && let Ok(list) = rx.try_recv()
-        {
-            self.donors = (list, None);
-        }
         if let Some(rx) = &self.hw_rx
             && let Ok(hw) = rx.try_recv()
         {
@@ -1466,26 +1389,10 @@ impl App {
                 self.s.set("pipelines_all", "off");
             }
         }
-        if let Check::Checking(rx) = &self.check
-            && let Ok(r) = rx.try_recv()
-        {
-            let mine = update::order_of(&self.root.version);
-            self.check = match r {
-                Ok(Some(rel)) if mine.is_some_and(|m| rel.order > m) => Check::New(rel),
-                Ok(_) => Check::Latest,
-                Err(e) => Check::Failed(e),
-            };
-        }
         let finished = self.task.as_ref().and_then(|t| t.done.try_recv().ok());
         if let Some(result) = finished {
             let task = self.task.take();
             match (task.map(|t| t.work), result) {
-                (Some(Work::Update(rel)), Ok(_)) => {
-                    self.say_then(fmt(self.t("m_update_done"), &[&rel.version_text()]), Kind::Info, Then::Relaunch);
-                }
-                (Some(Work::Update(_)), Err(e)) => {
-                    self.say(fmt(self.t("m_update_bad"), &[&e]), Kind::Warning);
-                }
                 (Some(Work::Deps(_)), Err(e)) => {
                     self.say(e, Kind::Warning);
                 }
@@ -1556,21 +1463,9 @@ impl App {
             self.running = (Some(std::time::Instant::now()), paths::game_processes_of(&layer.exe));
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
-        if self.task.is_some() || matches!(self.check, Check::Checking(_)) || self.hw_rx.is_some() || self.folder_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() {
+        if self.task.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
-    }
-
-    fn on_update(&mut self) {
-        let Check::New(rel) = &self.check else {
-            self.start_check();
-            return;
-        };
-        let rel = rel.clone();
-        let bytes = clancy_net::size(&rel.zip_url()).unwrap_or(18 << 20);
-        let mb = ((bytes as f64) / f64::from(1u32 << 20)).round().max(1.0);
-        let ask = fmt(self.t("m_update"), &[&self.root.version, &rel.version_text(), &format!("{mb:.0}")]);
-        self.ask(ask, Kind::Question, Then::Update(rel));
     }
 
     fn keys(&mut self, ctx: &egui::Context) -> bool {

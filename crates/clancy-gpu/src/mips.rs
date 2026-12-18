@@ -2059,25 +2059,62 @@ pub(crate) fn submission() {
 
 /// The most bytes and textures moved at one look: smoothed so a single frame
 /// never receives a 32+ MiB copy/descriptor burst while still sustaining up to
-/// ~88 MiB/s of background defragmentation when VRAM is tight.
+/// ~88 MiB/s of background defragmentation when VRAM is tight; stepped up to
+/// 20 textures / 16 MiB every frame in [`CompactPressure::Emergency`] (within
+/// 96 MiB of or over Windows' DXGI budget) to free heaps before WDDM eviction.
 const COMPACT_MOST_BYTES: u64 = 8 << 20;
 const COMPACT_MOST_TEXTURES: usize = 12;
+const COMPACT_MOST_BYTES_EMERGENCY: u64 = 16 << 20;
+const COMPACT_MOST_TEXTURES_EMERGENCY: usize = 20;
+/// Proximity to DXGI budget that activates emergency per-frame compaction.
+const COMPACT_EMERGENCY_MARGIN: u64 = 96 << 20;
 /// The most sparse heaps looked at, and what a heap holds at most to be one
 /// (thousandths of its size).
 const COMPACT_HEAPS: usize = 64;
 const SPARSE_MILLI: u64 = 500;
-/// Frames between compaction looks under target and past target.
+/// Frames between compaction looks under target, past target, and near/over budget.
 const COMPACT_EVERY_FRAMES: u64 = 4;
 const COMPACT_EVERY_FRAMES_OVER: u64 = 2;
+const COMPACT_EVERY_FRAMES_EMERGENCY: u64 = 1;
 /// Base cooldown (in frames) when a compaction look makes no progress (all
 /// candidates refused with `no_room` or nothing movable), doubling up to
 /// [`COMPACT_MAX_COOLDOWN_FRAMES`] so stuck heaps do not rescan `m.slots`
 /// every frame.
 const COMPACT_STALL_COOLDOWN_FRAMES: u64 = 15;
 const COMPACT_MAX_COOLDOWN_FRAMES: u64 = 120;
+const COMPACT_STALL_COOLDOWN_EMERGENCY: u64 = 8;
+const COMPACT_MAX_COOLDOWN_EMERGENCY: u64 = 45;
 const COMPACT_MAX_BACKOFF_SHIFT: u32 = 3;
 /// Relocations refused in a look before it ends (no room in fuller heaps).
 const COMPACT_MOST_REFUSED: u32 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompactPressure {
+    Calm,
+    OverTarget,
+    Emergency,
+}
+
+impl CompactPressure {
+    fn from_figures(f: Option<crate::cardmem::Figures>) -> Self {
+        match f {
+            Some(f) if f.budget > 0 && f.used.saturating_add(COMPACT_EMERGENCY_MARGIN) >= f.budget => Self::Emergency,
+            Some(f) if f.used > f.target() => Self::OverTarget,
+            _ => Self::Calm,
+        }
+    }
+
+    fn card_over(self) -> bool {
+        !matches!(self, Self::Calm)
+    }
+
+    fn limits(self) -> (usize, u64) {
+        match self {
+            Self::Emergency => (COMPACT_MOST_TEXTURES_EMERGENCY, COMPACT_MOST_BYTES_EMERGENCY),
+            Self::OverTarget | Self::Calm => (COMPACT_MOST_TEXTURES, COMPACT_MOST_BYTES),
+        }
+    }
+}
 
 /// Frame-based pacer with exponential backoff for [`compact`].
 #[derive(Default)]
@@ -2100,15 +2137,25 @@ impl CompactPacer {
     }
 
     /// Records the outcome of a compaction look on `frame`.
-    fn finish(&mut self, frame: u64, card_over: bool, moved: usize, dropped: u64) {
+    fn finish(&mut self, frame: u64, pressure: CompactPressure, moved: usize, dropped: u64) {
         if moved > 0 || dropped > 0 {
             self.stalls = 0;
-            let step = if card_over { COMPACT_EVERY_FRAMES_OVER } else { COMPACT_EVERY_FRAMES };
+            let step = match pressure {
+                CompactPressure::Emergency => COMPACT_EVERY_FRAMES_EMERGENCY,
+                CompactPressure::OverTarget => COMPACT_EVERY_FRAMES_OVER,
+                CompactPressure::Calm => COMPACT_EVERY_FRAMES,
+            };
             self.next_frame = frame.saturating_add(step);
         } else {
             let shift = self.stalls.min(COMPACT_MAX_BACKOFF_SHIFT);
             self.stalls = self.stalls.saturating_add(1).min(COMPACT_MAX_BACKOFF_SHIFT + 1);
-            let cooldown = (COMPACT_STALL_COOLDOWN_FRAMES << shift).min(COMPACT_MAX_COOLDOWN_FRAMES);
+            let (base, cap) = match pressure {
+                CompactPressure::Emergency => (COMPACT_STALL_COOLDOWN_EMERGENCY, COMPACT_MAX_COOLDOWN_EMERGENCY),
+                CompactPressure::OverTarget | CompactPressure::Calm => {
+                    (COMPACT_STALL_COOLDOWN_FRAMES, COMPACT_MAX_COOLDOWN_FRAMES)
+                }
+            };
+            let cooldown = (base << shift).min(cap);
             self.next_frame = frame.saturating_add(cooldown);
         }
     }
@@ -2164,14 +2211,14 @@ fn compact(m: &mut Mips, frame: u64) {
     // Past the card's target, the streaming pressure thins textures
     // (`crate::cardmem`): space stranded in the heaps is then worth moving
     // for even where it is a small share of them.
-    let card_over = crate::cardmem::figures().is_some_and(|f| f.used > f.target());
-    if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over) {
+    let pressure = CompactPressure::from_figures(crate::cardmem::figures());
+    if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), pressure.card_over()) {
         m.compact_pacer.not_wanted(frame);
         return;
     }
     let Some((sparse, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return };
     if sparse.is_empty() || free == 0 {
-        m.compact_pacer.finish(frame, card_over, 0, 0);
+        m.compact_pacer.finish(frame, pressure, 0, 0);
         return;
     }
     let Some(host) = crate::host::host() else { return };
@@ -2224,9 +2271,10 @@ fn compact(m: &mut Mips, frame: u64) {
         .map(|(_, g)| g)
         .collect();
     order.sort_by_key(|g| g.rank);
+    let (most_textures, most_bytes) = pressure.limits();
     let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
     for g in order {
-        if moved >= COMPACT_MOST_TEXTURES || bytes >= COMPACT_MOST_BYTES || refused >= COMPACT_MOST_REFUSED {
+        if moved >= most_textures || bytes >= most_bytes || refused >= COMPACT_MOST_REFUSED {
             break;
         }
         let Some(old) = g.hosted.made() else { continue };
@@ -2254,7 +2302,7 @@ fn compact(m: &mut Mips, frame: u64) {
     }
     COMPACTED[0].fetch_add(moved as u64, Relaxed);
     COMPACTED[1].fetch_add(bytes, Relaxed);
-    m.compact_pacer.finish(frame, card_over, moved, dropped);
+    m.compact_pacer.finish(frame, pressure, moved, dropped);
 }
 
 /// The compaction since the start (the budget's line, `crate::cardmem`):
@@ -3414,8 +3462,10 @@ mod make_ahead_tests {
 #[cfg(test)]
 mod compact_pacer_tests {
     use super::{
-        COMPACT_EVERY_FRAMES, COMPACT_EVERY_FRAMES_OVER, COMPACT_MAX_COOLDOWN_FRAMES,
-        COMPACT_STALL_COOLDOWN_FRAMES, CompactPacer,
+        COMPACT_EVERY_FRAMES, COMPACT_EVERY_FRAMES_EMERGENCY, COMPACT_EVERY_FRAMES_OVER,
+        COMPACT_MAX_COOLDOWN_EMERGENCY, COMPACT_MAX_COOLDOWN_FRAMES, COMPACT_MOST_BYTES,
+        COMPACT_MOST_BYTES_EMERGENCY, COMPACT_MOST_TEXTURES, COMPACT_MOST_TEXTURES_EMERGENCY,
+        COMPACT_STALL_COOLDOWN_EMERGENCY, COMPACT_STALL_COOLDOWN_FRAMES, CompactPacer, CompactPressure,
     };
 
     #[test]
@@ -3425,15 +3475,21 @@ mod compact_pacer_tests {
         assert!(p.due(1));
 
         // Progress under target waits COMPACT_EVERY_FRAMES.
-        p.finish(10, false, 4, 0);
+        p.finish(10, CompactPressure::Calm, 4, 0);
         assert!(!p.due(10));
         assert!(!p.due(10 + COMPACT_EVERY_FRAMES - 1));
         assert!(p.due(10 + COMPACT_EVERY_FRAMES));
 
         // Progress past target waits COMPACT_EVERY_FRAMES_OVER.
-        p.finish(20, true, 0, 2);
+        p.finish(20, CompactPressure::OverTarget, 0, 2);
         assert!(!p.due(20 + COMPACT_EVERY_FRAMES_OVER - 1));
         assert!(p.due(20 + COMPACT_EVERY_FRAMES_OVER));
+
+        // Emergency near/over DXGI budget steps every frame with higher move caps.
+        assert_eq!(CompactPressure::Calm.limits(), (COMPACT_MOST_TEXTURES, COMPACT_MOST_BYTES));
+        assert_eq!(CompactPressure::Emergency.limits(), (COMPACT_MOST_TEXTURES_EMERGENCY, COMPACT_MOST_BYTES_EMERGENCY));
+        p.finish(30, CompactPressure::Emergency, 5, 0);
+        assert!(p.due(30 + COMPACT_EVERY_FRAMES_EMERGENCY));
 
         // Consecutive stalled looks back off exponentially up to the cap.
         let mut f = 100;
@@ -3444,18 +3500,23 @@ mod compact_pacer_tests {
             COMPACT_MAX_COOLDOWN_FRAMES,
             COMPACT_MAX_COOLDOWN_FRAMES,
         ] {
-            p.finish(f, true, 0, 0);
+            p.finish(f, CompactPressure::OverTarget, 0, 0);
             assert!(!p.due(f + expected - 1));
             assert!(p.due(f + expected));
             f += expected;
         }
 
-        // Progress or not_wanted resets backoff immediately.
-        p.finish(f, true, 1, 0);
+        // Progress resets backoff; emergency stalls use the shorter cooldown cap.
+        p.finish(f, CompactPressure::OverTarget, 1, 0);
         assert!(p.due(f + COMPACT_EVERY_FRAMES_OVER));
-        p.finish(f + 10, true, 0, 0);
-        assert!(!p.due(f + 10 + COMPACT_STALL_COOLDOWN_FRAMES - 1));
-        p.not_wanted(f + 50);
-        assert!(p.due(f + 50 + COMPACT_EVERY_FRAMES_OVER));
+        p.finish(f + 10, CompactPressure::Emergency, 0, 0);
+        assert!(!p.due(f + 10 + COMPACT_STALL_COOLDOWN_EMERGENCY - 1));
+        assert!(p.due(f + 10 + COMPACT_STALL_COOLDOWN_EMERGENCY));
+        for step in 0..4 {
+            p.finish(f + 20 + step * 50, CompactPressure::Emergency, 0, 0);
+        }
+        assert!(p.due(f + 20 + 3 * 50 + COMPACT_MAX_COOLDOWN_EMERGENCY));
+        p.not_wanted(f + 500);
+        assert!(p.due(f + 500 + COMPACT_EVERY_FRAMES_OVER));
     }
 }

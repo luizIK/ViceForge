@@ -549,11 +549,13 @@ fn category_extra(small: bool, separate: bool) -> u64 {
     }
 }
 
-/// [`category_extra`]'s default: 1000 MB with the CPU's chunks apart, 800 on
-/// a dedicated card of 7 to 10 GiB otherwise, none on another.
+/// [`category_extra`]'s default: 1250 MB with the CPU's chunks apart (keeping
+/// 2000 + 1250 = 3250 MB -> 840.9 MB largest category, matching 3.5.3/4.0.4 so
+/// textures do not cycle), 800 on a dedicated card of 7 to 10 GiB otherwise,
+/// none on another.
 fn default_category_extra(small: bool, separate: bool) -> u64 {
     match (separate, small) {
-        (true, _) => 1000 << 20,
+        (true, _) => 1250 << 20,
         (false, true) => 800 << 20,
         (false, false) => 0,
     }
@@ -613,13 +615,16 @@ fn cpu_cap_bytes() -> u64 {
 }
 
 /// The automatic budget of the GPU's chunks alone on a card of 7 to 10 GiB,
-/// with the CPU's apart (ViceForge 3.5.3's), MB.
-const AUTO_SEPARATE_MB: u64 = 2250;
+/// with the CPU's apart, MB. Lowered from 2250 to 2000 in ViceForge 4.0.6 so
+/// long sessions (where driver/pipeline `no pool` VRAM grows from ~1.5 to
+/// ~1.9 GB and Windows' DXGI budget can tighten to ~6.8 GB) stay under budget
+/// without triggering WDDM eviction.
+const AUTO_SEPARATE_MB: u64 = 2000;
 
 /// How far the elastic budget rises over the lowered one with the CPU's
-/// chunks apart (3.5.3's adaptive budget went from 2250 to 2450), bytes;
-/// `CLANCY_STREAM_ELASTIC_MOST_MB` names its most instead.
-const SEPARATE_RISE: u64 = 200 << 20;
+/// chunks apart (2000 -> 2150 MB), bytes; `CLANCY_STREAM_ELASTIC_MOST_MB`
+/// names its most instead.
+const SEPARATE_RISE: u64 = 150 << 20;
 
 /// The elastic budget's most for a pool lowered to `lowered` from `own` in
 /// `arena` bytes: the title's own within the arena (Clancy 1.9.8), or with the
@@ -2691,20 +2696,20 @@ mod tests {
         assert_eq!(super::lowered_category(mb(1029), cat, mb(3977)) >> 20, 983);
         assert_eq!(super::category_ask(mb(3500), mb(3977), mb(800)), mb(3977));
         assert_eq!(super::category_ask(mb(3000), mb(3977), 0), mb(3000));
-        // 4.0.4: with the CPU's chunks apart, 1000 above the GPU's 2250 (3.5.3's 840.9 MB).
-        assert_eq!(super::default_category_extra(true, true), mb(1000));
+        // 4.0.6: with the CPU's chunks apart, 1250 above the GPU's 2000 (keeps 3.5.3's 840.9 MB category).
+        assert_eq!(super::default_category_extra(true, true), mb(1250));
         assert_eq!(super::default_category_extra(true, false), mb(800));
         assert_eq!(super::default_category_extra(false, false), 0);
-        let apart = super::category_ask(mb(2250), mb(3977), super::default_category_extra(true, true));
+        let apart = super::category_ask(mb(2000), mb(3977), super::default_category_extra(true, true));
         assert_eq!(apart, mb(3250));
         assert_eq!(super::lowered_category(mb(1029), apart, mb(3977)) >> 20, 840);
         // The switch and the elastic budget's most.
         assert!(super::separate_asked(None, true) && !super::separate_asked(None, false));
         assert!(!super::separate_asked(Some(" 0 "), true) && super::separate_asked(Some("on"), false));
-        assert_eq!(super::elastic_most(mb(2250), mb(3977), mb(8192), true, None), mb(2450));
+        assert_eq!(super::elastic_most(mb(2000), mb(3977), mb(8192), true, None), mb(2150));
         assert_eq!(super::elastic_most(mb(3000), mb(3977), mb(8192), false, None), mb(3977));
-        assert_eq!(super::elastic_most(mb(2250), mb(3977), mb(8192), true, Some(2000)), mb(2250));
-        assert_eq!(super::elastic_most(mb(2250), mb(3977), mb(8192), true, Some(9000)), mb(3977));
+        assert_eq!(super::elastic_most(mb(2000), mb(3977), mb(8192), true, Some(1800)), mb(2000));
+        assert_eq!(super::elastic_most(mb(2000), mb(3977), mb(8192), true, Some(9000)), mb(3977));
         assert_eq!(super::lowered_category(mb(100), mb(3000), mb(3977)) >> 20, 75);
         // The small ones stay.
         for small in [16, 8, 1, 0] {

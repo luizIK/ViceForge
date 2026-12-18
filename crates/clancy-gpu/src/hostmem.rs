@@ -365,6 +365,11 @@ impl Account {
     }
 }
 
+/// Current bytes tracked in `pool` at `place` (single atomic load, lock-free).
+pub(crate) fn pool_bytes(pool: Pool, place: Place) -> u64 {
+    BYTES[pool as usize][place as usize].load(Ordering::Relaxed)
+}
+
 /// Reads the account: atomics, and D3D12 Memory Allocator's own counts
 /// (`crate::texheap::bytes`, under the allocator's budget lock, which it
 /// writes only when it asks the system for the budget; no lock of the

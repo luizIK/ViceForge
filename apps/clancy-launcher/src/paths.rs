@@ -4,20 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-pub const REPO_URL: &str = "https://github.com/ka1qux/clancy-larp";
-/// Where a player in Brazil can support the project: a PIX donation page on LivePix.
-pub const DONATE_URL: &str = "https://livepix.gg/ka1qux";
-/// Where a player in any other country can support the project: the Ko-fi page (card or PayPal).
-pub const KOFI_URL: &str = "https://ko-fi.com/ka1qux";
-/// Clancy's Discord server (1.9): a permanent invite.
-pub const DISCORD_URL: &str = "https://discord.gg/CTUvmvEMRu";
-/// The same donation as a PIX "copy and paste" code (a random key; any amount), for a bank app.
-pub const PIX_CODE: &str = "00020101021126580014br.gov.bcb.pix0136a608181f-dd05-4d02-aa97-12161256f2175204000053039865802BR5920KAIQUE C DE OLIVEIRA6009SAO PAULO62070503***6304FE77";
-pub const RELEASE_LATEST: &str = "https://github.com/ka1qux/clancy-larp/releases/latest";
-pub const RELEASE_API: &str = "https://api.github.com/repos/ka1qux/clancy-larp/releases/latest";
-/// The last 30 releases and pre-releases (the test channel).
-pub const RELEASES_API: &str = "https://api.github.com/repos/ka1qux/clancy-larp/releases?per_page=30";
-pub const RELEASE_DOWNLOAD: &str = "https://github.com/ka1qux/clancy-larp/releases/download";
+pub const VICEFORGE_VERSION: &str = "4.0.6";
 pub const AGILITY_PAGE: &str = "https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2";
 pub const FSR_PAGE: &str = "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/main/Kits/FidelityFX/signedbin";
 pub const DLSS_PAGE: &str = "https://github.com/NVIDIA/DLSS";
@@ -25,9 +12,6 @@ pub const STREAMLINE_PAGE: &str = "https://github.com/NVIDIA-RTX/Streamline/rele
 pub const SDL_PAGE: &str = "https://github.com/libsdl-org/SDL/releases/tag/release-3.4.22";
 pub const XESS_PAGE: &str = "https://github.com/intel/xess/releases/tag/v3.0.2";
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
-/// The launcher's own file name in a packaged folder (not `clancy.exe`: a process of that name
-/// is the game to [`game_running`]).
-pub const LAUNCHER_EXE: &str = "Clancy Launcher.exe";
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -56,9 +40,8 @@ pub struct Layer {
 pub struct Root {
     pub dir: PathBuf,
     pub layer: Option<Layer>,
-    /// A release folder (`bin\clancy.exe` beside the launcher): updates are offered.
+    /// A packaged release folder (`bin\clancy.exe` beside the launcher).
     pub packaged: bool,
-    pub version: String,
 }
 
 impl Root {
@@ -88,13 +71,7 @@ impl Root {
         } else {
             (None, false)
         };
-        let version = [dir.join("VERSION"), dir.join("..").join("..").join("VERSION"), dir.join("..").join("VERSION")]
-            .iter()
-            .find_map(|p| std::fs::read_to_string(p).ok())
-            .and_then(|t| t.lines().next().map(|l| l.trim().to_owned()))
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "0.0.0".to_owned());
-        Root { dir: dir.to_path_buf(), layer, packaged, version }
+        Root { dir: dir.to_path_buf(), layer, packaged }
     }
 
     pub fn ini(&self) -> PathBuf {

@@ -100,30 +100,12 @@ impl App {
         let mark = Rect::from_min_size(pos2(rect.left() + 18.0, rect.center().y - 14.0), vec2(28.0, 28.0));
         super::brand::paint_mark(p, mark);
         let title_r = paint_text(ui, pos2(mark.right() + 10.0, rect.center().y - 5.0), Align2::LEFT_CENTER, "VICEFORGE", cond(18.0), c::TEXT);
-        let badge_text = format!("4.0  \u{00B7}  base {}", self.root.version);
+        let badge_text = format!("v{}", paths::VICEFORGE_VERSION);
         paint_text(ui, pos2(title_r.left() + 1.0, title_r.bottom() + 2.0), Align2::LEFT_TOP, &badge_text, FontId::new(pt(8.0), egui::FontFamily::Name("medium".into())), c::ACCENT);
-
-        // Right: compact Discord button (keeps community link accessible without a sidebar).
-        let discord_rect = Rect::from_min_size(pos2(rect.right() - 18.0 - 34.0, rect.center().y - 17.0), vec2(34.0, 34.0));
-        let d_resp = ui.interact(discord_rect, ui.scope_id().with("discord_top"), Sense::click());
-        let discord_blue = Color32::from_rgb(0x58, 0x65, 0xF2);
-        if d_resp.hovered() {
-            ui.painter().rect_filled(discord_rect, CornerRadius::same(8), c::NAV_HOVER);
-        }
-        ui.painter().rect_stroke(
-            discord_rect,
-            CornerRadius::same(8),
-            Stroke::new(1.0, if d_resp.hovered() { discord_blue } else { c::CARD_LINE }),
-            StrokeKind::Inside,
-        );
-        paint_text(ui, discord_rect.center(), Align2::CENTER_CENTER, "\u{E8F2}", icon(12.0), discord_blue);
-        if d_resp.on_hover_text(self.t("discord_tip")).clicked() {
-            paths::open(paths::DISCORD_URL);
-        }
 
         // Center/Right: horizontal pill navigation tabs for the 5 pages.
         let nav_left = title_r.right().max(mark.right() + 128.0) + 18.0;
-        let nav_right = discord_rect.left() - 14.0;
+        let nav_right = rect.right() - 18.0;
         let avail = (nav_right - nav_left).max(200.0);
         let tab_font_sel = FontId::new(pt(10.5), egui::FontFamily::Name("semibold".into()));
         let tab_font_off = FontId::new(pt(10.5), egui::FontFamily::Name("medium".into()));
@@ -161,9 +143,6 @@ impl App {
                 );
             } else if resp.hovered() {
                 painter.rect_filled(r, CornerRadius::same(9), c::NAV_HOVER);
-            }
-            if PAGES[n].0 == "support" && matches!(self.check, Check::New(_)) {
-                painter.circle_filled(pos2(r.right() - 8.0, r.top() + 8.0), 3.5, c::CTA);
             }
             let font = if sel { tab_font_sel.clone() } else { tab_font_off.clone() };
             let label = self.t(key);

@@ -2496,8 +2496,6 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
-    // A frame of an MVFG capture ([`crate::mvfgdump`]), written once the list has run.
-    let mut dump = None;
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2643,9 +2641,6 @@ pub(crate) fn present(
                                 tracing::warn!("MVFG frame generation: the interface not put back ({why})");
                             }
                         }
-                        if failure.is_none() {
-                            dump = crate::mvfgdump::record(list, &frame, &pictures.kept);
-                        }
                     }
                 }
                 let to_show: Vec<_> = pictures
@@ -2667,9 +2662,6 @@ pub(crate) fn present(
     });
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
-    if let Some(dump) = dump.filter(|_| ran) {
-        crate::mvfgdump::sent(dump, &p.fence, p.sent);
-    }
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {

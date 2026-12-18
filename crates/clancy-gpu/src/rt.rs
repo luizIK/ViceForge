@@ -1960,6 +1960,12 @@ const COMPACT_MOST_SMALL: usize = 32;
 /// Compacted output byte budget per top-level build (always allowing at least one structure so
 /// oversized BLASes still compact).
 const COMPACT_MOST_BYTES: u64 = 8 << 20;
+/// Faster compaction budget used automatically when the RayTracing pool swells past
+/// [`RT_COMPACT_PRESSURE_BYTES`] or when VRAM passes target, preventing uncompacted 2.6x
+/// temporary slabs from pushing 8 GB cards over Windows' DXGI budget during scene loads.
+const COMPACT_MOST_PRESSURE: usize = 96;
+const COMPACT_MOST_BYTES_PRESSURE: u64 = 24 << 20;
+const RT_COMPACT_PRESSURE_BYTES: u64 = 384 << 20;
 
 fn parse_compact_most(env: Option<&str>, small_card: bool) -> usize {
     if let Some(n) = env.and_then(|v| v.trim().parse::<usize>().ok()) {
@@ -1973,9 +1979,27 @@ fn compact_most() -> usize {
     *MOST.get_or_init(|| {
         let small = crate::cardmem::small_card().unwrap_or(false);
         let n = parse_compact_most(std::env::var("CLANCY_RT_COMPACT_MOST").ok().as_deref(), small);
-        tracing::info!(most = n, max_mb = COMPACT_MOST_BYTES >> 20, small_vram = small, "host ray tracing: prebuilt compaction cap per TLAS build (CLANCY_RT_COMPACT_MOST)");
+        tracing::info!(
+            most = n,
+            max_mb = COMPACT_MOST_BYTES >> 20,
+            pressure_most = n.max(COMPACT_MOST_PRESSURE),
+            pressure_mb = COMPACT_MOST_BYTES_PRESSURE >> 20,
+            small_vram = small,
+            "host ray tracing: prebuilt compaction cap per TLAS build (CLANCY_RT_COMPACT_MOST)"
+        );
         n
     })
+}
+
+/// Adaptive per-TLAS compaction cap: smooth `(base_most, 8 MiB)` while VRAM and the RT pool
+/// are calm; boosted to `(max(base_most, 96), 24 MiB)` when RT VRAM exceeds 384 MiB or the
+/// card is past its target so temporary uncompacted slabs drain before WDDM eviction.
+fn compact_budget(base_most: usize, rt_bytes: u64, card_over: bool) -> (usize, u64) {
+    if card_over || rt_bytes >= RT_COMPACT_PRESSURE_BYTES {
+        (base_most.max(COMPACT_MOST_PRESSURE), COMPACT_MOST_BYTES_PRESSURE)
+    } else {
+        (base_most, COMPACT_MOST_BYTES)
+    }
 }
 
 /// Picks up to `max_count` prebuilt compaction candidates whose combined compacted size stays
@@ -2138,6 +2162,9 @@ fn compact_prebuilt(l: &crate::host::HostList) {
         return;
     }
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return };
+    let rt_bytes = crate::hostmem::pool_bytes(crate::hostmem::Pool::RayTracing, crate::hostmem::Place::Card);
+    let card_over = crate::cardmem::figures().is_some_and(|f| f.used > f.target());
+    let (max_count, max_bytes) = compact_budget(compact_most(), rt_bytes, card_over);
     let wanted: Vec<(u64, u64)> = {
         let guard = map_read();
         pick_compactions(
@@ -2145,8 +2172,8 @@ fn compact_prebuilt(l: &crate::host::HostList) {
                 .iter()
                 .flat_map(|m| m.iter())
                 .filter_map(|(&at, s)| s.compaction_size().map(|n| (at, n))),
-            compact_most(),
-            COMPACT_MOST_BYTES,
+            max_count,
+            max_bytes,
         )
     };
     if wanted.is_empty() {
@@ -2236,6 +2263,12 @@ fn prebuilt_compaction_picker_enforces_count_and_byte_caps() {
 
     let small = vec![(1, 256), (2, 256), (3, 256)];
     assert_eq!(pick_compactions(small, 2, 8 << 20), vec![(1, 256), (2, 256)]);
+
+    // Calm VRAM and RT pool keep smooth 32 / 8 MiB pacing; pressure boosts to 96 / 24 MiB.
+    assert_eq!(compact_budget(32, 250 << 20, false), (32, COMPACT_MOST_BYTES));
+    assert_eq!(compact_budget(32, RT_COMPACT_PRESSURE_BYTES, false), (COMPACT_MOST_PRESSURE, COMPACT_MOST_BYTES_PRESSURE));
+    assert_eq!(compact_budget(32, 100 << 20, true), (COMPACT_MOST_PRESSURE, COMPACT_MOST_BYTES_PRESSURE));
+    assert_eq!(compact_budget(128, 100 << 20, true), (128, COMPACT_MOST_BYTES_PRESSURE));
 }
 
 /// A dispatch of program `hash` dropped by [`skip_unbuilt`]: said once a program.

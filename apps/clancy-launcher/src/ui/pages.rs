@@ -34,14 +34,11 @@ impl App {
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(egui::Margin::symmetric(8, 2))
                     .show(ui, |ui| {
-                        ui.label(RichText::new("VICEFORGE 3.2").font(small()).color(c::ACCENT));
+                        ui.label(RichText::new(format!("VICEFORGE {}", paths::VICEFORGE_VERSION)).font(small()).color(c::ACCENT));
                     });
             });
-            let sub = match &self.check {
-                Check::New(r) => fmt(self.t("upd_banner"), &[&r.version_text()]),
-                _ => fmt(self.t("hero_sub"), &[&self.root.version]),
-            };
-            ui.label(RichText::new(sub).font(desc()).color(if matches!(self.check, Check::New(_)) { c::CTA } else { c::SUB }));
+            let sub = fmt(self.t("hero_sub"), &[paths::VICEFORGE_VERSION]);
+            ui.label(RichText::new(sub).font(desc()).color(c::SUB));
             ui.add_space(14.0);
             self.telemetry_cards(ui);
             ui.add_space(12.0);
@@ -178,70 +175,9 @@ impl App {
         self.language_row(ui);
         ui.add_space(12.0);
         self.page_tools(ui);
-        // Shown in full (1.9; behind a switch before, which players did not find), and before the
-        // supporters, whose whole list is long.
         head(ui, self.t("tab_advanced"), false);
         banner(ui, self.t("adv_show_note"), false);
         self.page_advanced(ui);
-        ui.add_space(12.0);
-        self.donors_section(ui);
-    }
-}
-
-impl App {
-    /// Support's top supporters: rank, name, message and amount, then the way to support the
-    /// project.
-    fn donors_section(&mut self, ui: &mut egui::Ui) {
-        head(ui, self.t("donors_top"), false);
-        let resp = ui.vertical(|ui| {
-            if self.donors.0.is_empty() {
-                ui.label(RichText::new(self.t("donors_none")).font(desc()).color(c::SUB));
-            }
-            for (n, d) in self.donors.0.iter().enumerate() {
-                // A row: the medal and the name with the message, the amount held at the right
-                // edge (a column down the list).
-                let r = egui::Frame::new().inner_margin(egui::Margin::symmetric(2, 9)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    egui::Sides::new().shrink_left().spacing(20.0).show(
-                        ui,
-                        |ui| {
-                            let (m, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
-                            ui.painter().circle_filled(m.center(), 13.0, medal_colour(n));
-                            let ink = if n < 3 { Color32::from_rgb(0x1A, 0x18, 0x1B) } else { c::TEXT };
-                            paint_text(ui, m.center(), Align2::CENTER_CENTER, &(n + 1).to_string(), cond(11.0), ink);
-                            ui.add_space(8.0);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.label(RichText::new(&d.name).font(title_font()).color(c::TEXT));
-                                if !d.message.is_empty() {
-                                    ui.add(egui::Label::new(RichText::new(format!("\u{201c}{}\u{201d}", d.message)).font(desc()).color(c::SUB)).truncate());
-                                }
-                            });
-                        },
-                        |ui| {
-                            ui.label(RichText::new(donors::reais(d.cents)).font(strong()).color(if n < 3 { medal_colour(n) } else { c::TEXT }));
-                        },
-                    );
-                });
-                let rect = r.response.rect;
-                ui.painter().hline(rect.x_range(), rect.bottom() + 0.5, Stroke::new(1.0, c::LINE));
-            }
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if button(ui, self.t("b_donate"), true, 0.0, 34.0).on_hover_text(self.t("donate_tip")).clicked() {
-                    paths::open(paths::DONATE_URL);
-                }
-                ui.add_space(8.0);
-                if button(ui, self.t("donate_kofi"), true, 0.0, 34.0).on_hover_text(self.t("donate_kofi_tip")).clicked() {
-                    paths::open(paths::KOFI_URL);
-                }
-                ui.add_space(8.0);
-                ui.label(RichText::new(self.t("donors_note")).font(desc()).color(c::SUB));
-            });
-        });
-        if std::mem::take(&mut self.scroll_to_donors) {
-            resp.response.scroll_to_me(Some(Align::Min));
-        }
     }
 }
 

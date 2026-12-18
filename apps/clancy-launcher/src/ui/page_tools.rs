@@ -38,10 +38,10 @@ impl App {
     }
 
     pub(super) fn page_tools(&mut self, ui: &mut egui::Ui) {
-        let keys = ["b_open", "b_zip", "b_clear", "b_clear_old", "b_report", "b_reset", "b_check", "b_import", "b_tdr_raise", "b_tdr_reset", "b_donate", "donate_kofi", "b_pix_copy"];
+        let keys = ["b_open", "b_zip", "b_clear", "b_clear_old", "b_reset", "b_import", "b_tdr_raise", "b_tdr_reset"];
         let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0).fold(120.0, f32::max);
         let layer = self.root.layer.clone();
-        // The game's last crash, with what to try for its kind and the report.
+        // The game's last crash, with what to try for its kind and the logs zip.
         if self.last_crash.as_ref().is_none_or(|(read, _)| read.elapsed() >= std::time::Duration::from_secs(3)) {
             self.last_crash = Some((std::time::Instant::now(), services::last_crash(layer.as_ref())));
         }
@@ -54,15 +54,18 @@ impl App {
                 what = what.chars().take(160).collect::<String>() + "...";
             }
             let note = format!("{when}: {what}\n\n{}", self.t(services::crash_hint(&crash.what)));
-            let mut report = false;
+            let mut make_zip = false;
             card(ui, self.t("t_last_crash"), &note, true, |ui| {
-                report = button(ui, self.t("b_report"), false, bw, 32.0).clicked();
+                make_zip = button(ui, self.t("b_zip"), false, bw, 32.0).clicked();
             });
-            if report {
-                // What the log holds at the click, not what the page showed a moment ago.
-                let crash = services::last_crash(layer.as_ref()).unwrap_or(crash);
-                let when = paths::local_time(crash.when);
-                self.report(&crash, &when);
+            if make_zip {
+                if let Some(l) = &layer {
+                    if services::log_zip(l).is_none() {
+                        self.say(self.t("m_no_zip"), Kind::Warning);
+                    }
+                } else {
+                    self.say(self.t("m_no_layer"), Kind::Warning);
+                }
             }
         }
         head(ui, self.t("grp_files"), false);
@@ -137,65 +140,6 @@ impl App {
                 act = "reset";
             }
         });
-        card(ui, self.t("t_page"), self.t("t_page_note"), true, |ui| {
-            if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
-                act = "page";
-            }
-        });
-        card(ui, self.t("t_donate"), self.t("t_donate_note"), true, |ui| {
-            // The controls run from the right edge: PIX's page, the PIX code, then Ko-fi's.
-            if button(ui, self.t("b_donate"), false, bw, 32.0).on_hover_text(self.t("donate_tip")).clicked() {
-                act = "donate";
-            }
-            if button(ui, self.t("b_pix_copy"), false, bw, 32.0).clicked() {
-                act = "pix";
-            }
-            if button(ui, self.t("donate_kofi"), false, bw, 32.0).on_hover_text(self.t("donate_kofi_tip")).clicked() {
-                act = "kofi";
-            }
-        });
-        let note = format!(
-            "{}{}",
-            fmt(self.t("upd_current"), &[&self.root.version]),
-            match &self.check {
-                Check::Idle => String::new(),
-                Check::Checking(_) => self.t("upd_checking").to_owned(),
-                Check::Latest => self.t("upd_latest").to_owned(),
-                Check::New(r) => fmt(self.t("upd_new"), &[&r.version_text()]),
-                Check::Failed(e) => fmt(self.t("upd_failed"), &[e]),
-                Check::Dev => self.t("upd_dev").to_owned(),
-            }
-        );
-        let upd_label = match &self.check {
-            Check::New(r) => fmt(self.t("b_update"), &[&r.version_text()]),
-            _ => self.t("b_check").to_owned(),
-        };
-        let can = !matches!(self.check, Check::Dev | Check::Checking(_)) && self.task.is_none();
-        card(ui, self.t("t_update"), &note, true, |ui| {
-            ui.add_enabled_ui(can, |ui| {
-                if button(ui, &upd_label, false, bw, 32.0).clicked() {
-                    act = "update";
-                }
-            });
-            if let Check::New(r) = &self.check
-                && button(ui, self.t("b_notes"), false, bw, 32.0).clicked()
-            {
-                paths::open(&r.notes_url());
-            }
-        });
-        // The test channel: test builds (pre-releases) offered as updates too; a check again
-        // when it changes.
-        let tests_were = self.s.on("update_tests");
-        self.toggle_card(ui, "update_tests", "upd_tests", "upd_tests_note", true);
-        if tests_were != self.s.on("update_tests") && self.task.is_none() && !matches!(self.check, Check::Dev) {
-            self.start_check();
-        }
-        if let Some(task) = &self.task
-            && let Work::Update(_) = task.work
-        {
-            let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
-            banner(ui, &format!("… {p}"), false);
-        }
         if matches!(act, "logs" | "saves" | "import" | "zip" | "cache") && layer.is_none() {
             self.say(self.t("m_no_layer"), Kind::Warning);
             return;
@@ -259,15 +203,7 @@ impl App {
                 }
             }
             "reset" => self.ask(self.t("m_reset"), Kind::Question, Then::Reset),
-            "page" => paths::open(paths::REPO_URL),
-            "donate" => paths::open(paths::DONATE_URL),
-            "kofi" => paths::open(paths::KOFI_URL),
             "prepare" => self.prepare_shaders(),
-            "pix" => {
-                ui.ctx().copy_text(paths::PIX_CODE.to_owned());
-                self.say(self.t("m_pix_copied"), Kind::Info);
-            }
-            "update" => self.on_update(),
             _ => {}
         }
     }

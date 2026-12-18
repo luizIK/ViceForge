@@ -100,7 +100,6 @@ pub mod fsr;
 mod fsrfg;
 mod xefg;
 mod mvfg;
-mod mvfgdump;
 pub mod capture;
 pub mod console;
 pub mod antilag;

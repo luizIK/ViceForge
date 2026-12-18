@@ -1,17 +1,16 @@
-//! The Clancy launcher (`Clancy Launcher.exe`): what `launcher.ps1` did, as a native window with
-//! no script behind it.
+//! The ViceForge launcher (`ViceForge Launcher.exe`): native Windows interface for the
+//! ViceForge compatibility layer.
 //!
 //! Arguments: `--lang en|pt` (the launcher's language, over `launcher.ini`); `--page 0..4` (the
 //! page it opens on); `--dry-run` (no window: prints what PLAY would write and start, to the
-//! console it was started from); `--update` (no window: what the update button does, told
-//! there); `--get-deps` (no window: the DLLs a new folder is offered, fetched and checked).
+//! console it was started from); `--get-deps` (no window: the DLLs a new folder is offered,
+//! fetched and checked).
 #![windows_subsystem = "windows"]
 
 mod cachesize;
 mod deps;
 #[cfg(test)]
 mod iconres;
-mod donors;
 mod keymap;
 mod mods;
 mod nativekeys;
@@ -33,7 +32,7 @@ fn note_panics(logs: &std::path::Path) {
     let logs = logs.to_path_buf();
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let text = format!("ViceForge launcher 3.0 (Clancy {}) crashed at {}\n{info}\n", env!("CARGO_PKG_VERSION"), paths::stamp_now());
+        let text = format!("ViceForge Launcher {} crashed at {}\n{info}\n", paths::VICEFORGE_VERSION, paths::stamp_now());
         let _ = std::fs::create_dir_all(&logs);
         let _ = std::fs::write(logs.join("launcher-crash.log"), text);
         default(info);
@@ -48,9 +47,6 @@ fn main() -> eframe::Result<()> {
     note_panics(&root.dir.join("logs"));
     if args.iter().any(|a| a == "--dry-run") {
         std::process::exit(dry_run(&root));
-    }
-    if args.iter().any(|a| a == "--update") {
-        std::process::exit(update_now(&root));
     }
     if args.iter().any(|a| a == "--get-deps") {
         std::process::exit(get_deps(&root));
@@ -109,46 +105,6 @@ fn dry_run(root: &paths::Root) -> i32 {
     println!("{} {}", layer.exe.display(), play::arguments(&s).join(" "));
     println!("log: {}", layer.home.join("logs").join("play.log").display());
     0
-}
-
-/// `--update`: the latest release checked and, if newer, installed over this folder, as the
-/// window's update does; 0 when up to date or updated.
-fn update_now(root: &paths::Root) -> i32 {
-    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-    // SAFETY: the parent's console, if it has one.
-    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
-    if !root.packaged {
-        println!("not a release folder (no bin\\clancy.exe beside the launcher)");
-        return 1;
-    }
-    let release = match update::latest() {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            println!("no release found");
-            return 1;
-        }
-        Err(e) => {
-            println!("check failed: {e:#}");
-            return 1;
-        }
-    };
-    let mine = update::order_of(&root.version);
-    println!("installed {}, latest {}", root.version, release.version_text());
-    if !mine.is_some_and(|m| release.order > m) {
-        println!("up to date");
-        return 0;
-    }
-    let progress: update::Progress = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    match update::install(root, &release, &progress) {
-        Ok(()) => {
-            println!("updated to {}", release.version_text());
-            0
-        }
-        Err(e) => {
-            println!("update failed: {e:#}");
-            1
-        }
-    }
 }
 
 /// `--get-deps`: the Agility SDK, FSR and (with an NVIDIA card) DLSS into the layer's `bin`, as
