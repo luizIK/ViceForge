@@ -703,6 +703,11 @@ fn committed(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Opt
     match r {
         Ok(()) => made.inspect(|b| {
             crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, b);
+            // ViceForge 4.0.3: above the streamed textures' default priority, as the
+            // layer's other buffers shaders write: the structures are read by every
+            // frame's rays, and one moved to the PC's memory when the card is past its
+            // budget slows each frame far more than a cold streamed texture would.
+            crate::residency::set_resource(&host.device, b, crate::residency::Priority::Elevated);
             crate::host::note_buffer(what, b, size);
         }),
         Err(e) => {

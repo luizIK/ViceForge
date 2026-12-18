@@ -252,6 +252,10 @@ fn make() -> Option<ID3D12Heap> {
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+    // ViceForge 4.0.3: the title's buffers the GPU owns are read by every frame's
+    // draws: above the streamed textures' default priority, so the system moves
+    // those first when the card is past its budget.
+    crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
     crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
     tracing::debug!(
         live_mb = COUNTS.live.load(Relaxed) >> 20,

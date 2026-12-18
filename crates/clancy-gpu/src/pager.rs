@@ -534,9 +534,29 @@ const SMALL_CATEGORY: u64 = 64 << 20;
 /// pool 1000 MB above its budget (2800 asked: the largest at 983 MB) and did
 /// not cycle; 800 above 3000 is that 983 MB again. The pool's own budget, and
 /// with it the card's memory, is not changed.
-fn category_extra(small: bool) -> u64 {
+///
+/// ViceForge 4.0.3: by default at least as far as a pool of
+/// [`CATEGORY_POOL_LEAST`] (3800 MB), so a pool budget asked for under
+/// 3000 MB (2600 in ViceForge's launcher.ini, to keep the card further from
+/// the system's budget) keeps the same 983 MB and does not bring the cycle
+/// back.
+fn category_extra(small: bool, pool: u64) -> u64 {
     let asked = std::env::var("CLANCY_STREAM_CATEGORY_EXTRA_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-    asked.unwrap_or(if small { 800 } else { 0 }).min(1 << 20) << 20
+    match asked {
+        Some(mb) => mb.min(1 << 20) << 20,
+        None if small => default_category_extra(pool),
+        None => 0,
+    }
+}
+
+/// The least pool the category budgets of a dedicated card of 7 to 10 GiB are
+/// lowered as for, by default ([`category_extra`]).
+const CATEGORY_POOL_LEAST: u64 = 3800 << 20;
+
+/// [`category_extra`]'s default on such a card for a pool budget of `pool`
+/// bytes: 800 MB, or up to [`CATEGORY_POOL_LEAST`] where that is more.
+fn default_category_extra(pool: u64) -> u64 {
+    (800u64 << 20).max(CATEGORY_POOL_LEAST.saturating_sub(pool))
 }
 
 /// The pool budget the category budgets are lowered in the ratio of: the
@@ -640,7 +660,7 @@ fn lower_budget() {
         return;
     }
     let card = host.map_or(0, crate::host::Host::adapter_memory);
-    let extra = category_extra(uma == Some(false) && (7u64 << 30..10u64 << 30).contains(&card));
+    let extra = category_extra(uma == Some(false) && (7u64 << 30..10u64 << 30).contains(&card), asked);
     let cat_asked = category_ask(asked, own, extra);
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
@@ -2531,6 +2551,13 @@ mod tests {
         assert_eq!(super::lowered_category(mb(1029), cat, mb(3977)) >> 20, 983);
         assert_eq!(super::category_ask(mb(3500), mb(3977), mb(800)), mb(3977));
         assert_eq!(super::category_ask(mb(3000), mb(3977), 0), mb(3000));
+        // 4.0.3: a pool asked for under 3000 MB keeps the categories as for 3800.
+        assert_eq!(super::default_category_extra(mb(3000)), mb(800));
+        assert_eq!(super::default_category_extra(mb(2600)), mb(1200));
+        assert_eq!(super::default_category_extra(mb(3400)), mb(800));
+        let low = super::category_ask(mb(2600), mb(3977), super::default_category_extra(mb(2600)));
+        assert_eq!(low, mb(3800));
+        assert_eq!(super::lowered_category(mb(1029), low, mb(3977)) >> 20, 983);
         assert_eq!(super::lowered_category(mb(100), mb(3000), mb(3977)) >> 20, 75);
         // The small ones stay.
         for small in [16, 8, 1, 0] {
