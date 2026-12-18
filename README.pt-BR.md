@@ -25,7 +25,7 @@
 - **Sair para a área de trabalho no jogo**: opção nativa no menu de pausa (`End` / `LB+RB` / clique do mouse) e no menu `F10`, com confirmação em 2 passos e encerramento limpo via suspensão Xbox para proteger os saves.
 - **Compatibilidade total com o cache de shaders**: mantém a mesma chave de tradução (`manifest 290cb6fb8c87a80d.12`), reaproveitando caches já compilados.
 
-Veja o histórico completo de versões (`1.0` a `4.0.8`) em [CHANGELOG.md](CHANGELOG.md).
+Veja o histórico completo de versões (`1.0` a `4.0.9`) em [CHANGELOG.md](CHANGELOG.md).
 
 ---
 

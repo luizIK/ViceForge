@@ -83,8 +83,6 @@ fn dry_run(root: &paths::Root) -> i32 {
     // SAFETY: the parent's console, if it has one.
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     let s = settings::Settings::load(&root.ini());
-    let mut root = root.clone();
-    root.with_data(s.get("data_dir"));
     let Some(layer) = &root.layer else {
         println!("clancy.exe not found (bin\\clancy.exe, or clancy.exe beside the launcher)");
         return 1;

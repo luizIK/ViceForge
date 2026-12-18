@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-pub const VICEFORGE_VERSION: &str = "4.0.8";
+pub const VICEFORGE_VERSION: &str = "4.0.9";
 pub const REPO_URL: &str = "https://github.com/luizIK/ViceForge";
 pub const RELEASE_LATEST: &str = "https://github.com/luizIK/ViceForge/releases/latest";
 pub const RELEASE_API: &str = "https://api.github.com/repos/luizIK/ViceForge/releases/latest";
@@ -39,8 +39,8 @@ pub struct Layer {
     pub bin: PathBuf,
     pub replace: Option<PathBuf>,
     pub home: PathBuf,
-    /// The title's data folder (saves, its settings, crashes): `data` in [`Self::home`], or the one
-    /// chosen in the launcher ([`data_dir`], [`Root::with_data`]).
+    /// The title's data folder (saves, its settings, crashes): `data` in [`Self::home`]. Since
+    /// 4.0.9 always: a folder chosen outside it is no longer used ([`old_data_dir`]).
     pub data: PathBuf,
 }
 
@@ -85,13 +85,6 @@ impl Root {
 
     pub fn ini(&self) -> PathBuf {
         self.dir.join("launcher.ini")
-    }
-
-    /// The data folder the settings choose (`data_dir`, [`data_dir`]) taken by the layer.
-    pub fn with_data(&mut self, chosen: &str) {
-        if let Some(l) = &mut self.layer {
-            l.data = data_dir(&l.home, chosen);
-        }
     }
 }
 
@@ -426,9 +419,15 @@ pub enum Kind {
 /// The title's data folder (saves, its settings): the one chosen in the launcher (Tools), else
 /// `data` in Clancy's. Chosen, one folder serves every Clancy folder (a new version unzipped
 /// beside the last plays on the same saves, nothing imported).
-pub fn data_dir(home: &Path, chosen: &str) -> PathBuf {
+/// The saves folder chosen outside the install in 4.0.7 and 4.0.8 (`data_dir`, `chosen`), when
+/// one was: a folder other than this install's own data folder (`own`, [`Layer::data`]). Since
+/// 4.0.9 the game's data is always `own`: the game opened on another port's folder converted that
+/// port's saves of the old layout to the versioned one (`clancy-hle`'s `xgamesave`), in place,
+/// and the other port found none. Its saves are offered for import instead (copied here; that
+/// folder is not changed).
+pub fn old_data_dir(own: &Path, chosen: &str) -> Option<PathBuf> {
     let chosen = chosen.trim().trim_end_matches('\\');
-    if chosen.is_empty() { home.join("data") } else { PathBuf::from(chosen) }
+    (!chosen.is_empty() && !nested(Path::new(chosen), own)).then(|| PathBuf::from(chosen))
 }
 
 /// The shader cache's folder: the one chosen in the launcher (Tools), else `cache` in Clancy's.
@@ -631,8 +630,10 @@ mod cache_folder_tests {
         let home = Path::new("C:\\Clancy");
         assert_eq!(cache_dir(home, ""), PathBuf::from("C:\\Clancy\\cache"));
         assert_eq!(cache_dir(home, "  D:\\Shaders\\ "), PathBuf::from("D:\\Shaders"));
-        assert_eq!(data_dir(home, ""), PathBuf::from("C:\\Clancy\\data"));
-        assert_eq!(data_dir(home, " D:\\Saves\\Clancy\\ "), PathBuf::from("D:\\Saves\\Clancy"));
+        let own = home.join("data");
+        assert_eq!(old_data_dir(&own, ""), None);
+        assert_eq!(old_data_dir(&own, "c:\\clancy\\DATA\\"), None);
+        assert_eq!(old_data_dir(&own, " D:\\Saves\\Clancy\\ "), Some(PathBuf::from("D:\\Saves\\Clancy")));
     }
 
     #[test]

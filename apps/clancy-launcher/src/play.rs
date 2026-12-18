@@ -548,6 +548,24 @@ fn copy_saves(data: &Path, backups: &Path, stamp: &str) -> std::io::Result<Optio
     Ok(Some(to))
 }
 
+/// The backups of the saves made while a saves folder outside the install was used (4.0.7 and
+/// 4.0.8, [`crate::paths::old_data_dir`]) kept for good: `saves-<stamp>` renamed
+/// `antes-4.0.9-saves-<stamp>`, which [`prune_backups`] leaves. The oldest may hold the only copy
+/// of another port's saves as they were before the game converted them. How many were renamed.
+pub fn keep_old_backups(backups: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(backups) else { return 0 };
+    entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .filter_map(|p| {
+            let name = p.file_name()?.to_string_lossy().into_owned();
+            name.starts_with("saves-").then(|| (p.with_file_name(format!("antes-4.0.9-{name}")), p))
+        })
+        .filter(|(to, from)| !to.exists() && std::fs::rename(from, to).is_ok())
+        .count()
+}
+
 /// The backups of the saves beyond [`SAVE_BACKUPS`], the oldest, removed.
 fn prune_backups(backups: &Path) -> std::io::Result<()> {
     let mut kept: Vec<PathBuf> = std::fs::read_dir(backups)?
@@ -1303,6 +1321,18 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(&backups).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(left.len(), 5);
         assert!(!left.contains(&"saves-20261210".to_owned()) && left.contains(&"saves-20261216".to_owned()));
+        // The backups made with a saves folder outside the install (4.0.7, 4.0.8) kept for good.
+        assert_eq!(keep_old_backups(&backups), 5);
+        assert_eq!(keep_old_backups(&backups), 0);
+        for i in 7..9 {
+            backup_saves(&data, &backups, &format!("2026121{i}")).unwrap();
+        }
+        let mut left: Vec<_> = std::fs::read_dir(&backups).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left.len(), 7);
+        assert_eq!(left[0], "antes-4.0.9-saves-20261212");
+        assert_eq!(left[6], "saves-20261218");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

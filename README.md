@@ -25,7 +25,7 @@
 - **In-Game Quit to Desktop**: native exit option in both the pause menu (`End` / `LB+RB` / mouse click) and the `F10` overlay menu with two-step confirmation and clean Xbox lifecycle shutdown to protect saves.
 - **Full Shader Cache Compatibility**: preserves the upstream shader translation key (`manifest 290cb6fb8c87a80d.12`) so existing shader caches remain valid.
 
-See [CHANGELOG.md](CHANGELOG.md) for the complete version history from `1.0` through `4.0.8`.
+See [CHANGELOG.md](CHANGELOG.md) for the complete version history from `1.0` through `4.0.9`.
 
 ---
 

@@ -1,6 +1,6 @@
 # ViceForge — histórico de versões
 
-Base atual (4.0.8): Clancy 1.9.8 (GPL-3.0-or-later; origem em NOTICE) com as mudanças do ViceForge por cima (rebase), compilado do código-fonte com `-C target-cpu=znver3` (ramo `main` em `luizIK/ViceForge`), MVFG v2+v4+v5+v6+v7 nativo em `crates/clancy-gpu/src/mvfg.hlsl` e launcher próprio ViceForge com envio de issues/logs e auto-updater via GitHub Releases, e OptiScaler v10 + FixFel + MFG Unlocker no zip completo da release (`third_party/optiscaler/`); opcional: OptiScaler v10 + FixFel + MFG Unlocker no lugar do frame gen do ViceForge (`optiscaler-ligar.cmd`) e no VODKA (`optiscaler-vodka-ligar.cmd`). Instalar: `atualizar-para-4.0.cmd`; recompilar: `tools\compilar-clancy.cmd`; voltar: `voltar-para-3.5.3.cmd`. Versões 3.0–3.5.3 usavam base Clancy 1.9.1; 1.0–2.7, Clancy 1.7.8.
+Base atual (4.0.9): Clancy 1.9.8 (GPL-3.0-or-later; origem em NOTICE) com as mudanças do ViceForge por cima (rebase), compilado do código-fonte com `-C target-cpu=znver3` (ramo `main` em `luizIK/ViceForge`), MVFG v2+v4+v5+v6+v7 nativo em `crates/clancy-gpu/src/mvfg.hlsl` e launcher próprio ViceForge com envio de issues/logs e auto-updater via GitHub Releases, e OptiScaler v10 + FixFel + MFG Unlocker no zip completo da release (`third_party/optiscaler/`); opcional: OptiScaler v10 + FixFel + MFG Unlocker no lugar do frame gen do ViceForge (`optiscaler-ligar.cmd`) e no VODKA (`optiscaler-vodka-ligar.cmd`). Instalar: `atualizar-para-4.0.cmd`; recompilar: `tools\compilar-clancy.cmd`; voltar: `voltar-para-3.5.3.cmd`. Versões 3.0–3.5.3 usavam base Clancy 1.9.1; 1.0–2.7, Clancy 1.7.8.
 
 SHA-256 dos binários:
 
@@ -22,6 +22,13 @@ SHA-256 dos binários:
 | clancy-mvfg-v3.exe | patches/mvfg-v3.hlsl | f3a65d17d8b011d7b4f396d5284196498fdd64e1a8e5241469fcce8383ab7f33 |
 | clancy-mvfg-v4.exe | patches/mvfg-v4.hlsl | ade2dbbc6160e5dd90f11182a0dc2d1fc13494748e08d3db1778e952c5a94cb5 |
 | clancy-mvfg-v5.exe | patches/mvfg-v5.hlsl | a3d4ff749c7a868b6ac6514e9f35ebd07fe683eeff0d1342fd7efffee6be4838 |
+
+## 4.0.9 — 18/12/2026
+Saves sempre na pasta `data` da própria instalação; trazer saves de outra pasta só pelo **Importar...**, que copia.
+- **Removida a opção "Pasta dos saves"** (Ferramentas, `data_dir` no `launcher.ini`): com ela apontando para a pasta de outro port/versão, o jogo abria os saves de lá e convertia no próprio lugar os saves do formato antigo (um arquivo por blob + `.display`) para o formato com versões (`Nome~hash\vN\…`, `migrate()` em `crates/clancy-hle/src/modules/xgamesave.rs`), apagando os originais. O outro port não achava mais os saves dele. Agora o jogo usa sempre `data` ao lado do `bin`, e outra pasta só é lida.
+- **Quem tinha uma pasta escolhida**: ao abrir a 4.0.9, o launcher limpa o `data_dir` e, se aquela pasta tem saves do jogo, pergunta uma vez se quer importá-los. O Importar faz backup dos saves desta instalação em `backups\saves-<data>` antes e não muda nada na outra pasta. Dá para fazer depois pelo **Importar...** em Ferramentas.
+- **Backups guardados de vez**: na mesma hora, os backups de saves que já existem (`backups\saves-<data>`) viram `backups\antes-4.0.9-saves-<data>`, que a limpeza dos 5 mais novos não apaga. O mais antigo pode ser a única cópia dos saves do outro port como eram antes da conversão.
+- **Para recuperar saves já convertidos pela 4.0.7/4.0.8**: o backup feito antes do primeiro início com a pasta trocada ainda tem os saves no formato antigo; com o jogo fechado, copie o `saves` e o `storage` de lá de volta para a pasta do outro port.
 
 ## 4.0.8 — 18/12/2026
 OptiScaler no pacote completo da release, sem pesar nas atualizações. Os binários da release são compilados sem `-C target-cpu` (x86-64 portável), para rodar em qualquer CPU.

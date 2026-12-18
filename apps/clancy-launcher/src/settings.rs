@@ -59,6 +59,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("audio_lock", "auto"),
     ("weather_fix", "off"),
     ("cache_dir", ""),
+    // Read only to offer the saves of a folder chosen in 4.0.7 and 4.0.8, then cleared (4.0.9).
     ("data_dir", ""),
     ("cache_old_seen", "0"),
     ("rt_omm", "on"),
