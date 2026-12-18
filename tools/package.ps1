@@ -1,20 +1,20 @@
 <#
   Makes a folder ready to play from a release build of this repository:
 
-    <Out>\Clancy Launcher.exe           target\release\clancy-launcher.exe (the launcher)
-    <Out>\Clancy.cmd                    opens it (launcher\; older launchers reopen by it)
+    <Out>\ViceForge Launcher.exe        target\release\clancy-launcher.exe (the launcher)
+    <Out>\ViceForge.cmd                 opens it (launcher\)
     <Out>\nvidia-shader-heap.cmd        launcher\
-    <Out>\bin\clancy.exe                 target\release\clancy.exe
-    <Out>\bin\shader-replace\            target\shader-replace (both heap sizes)
-    <Out>\bin\D3D12\                     to fill: the Agility SDK (below)
-    <Out>\bin\fsr\                       optional: AMD FidelityFX (below)
+    <Out>\bin\clancy.exe                target\release\clancy.exe
+    <Out>\bin\shader-replace\           target\shader-replace (both heap sizes)
+    <Out>\bin\D3D12\                    to fill: the Agility SDK (below)
+    <Out>\bin\fsr\                      optional: AMD FidelityFX (below)
     <Out>\README.txt
 
   Nothing from the game and no third-party binary is copied: the two folders
   to fill get a note of where their files come from.
 
   Usage:  cargo build --release -p clancy -p clancy-launcher
-          powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Out C:\Games\Clancy
+          powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Out C:\Games\ViceForge
 
   -Approved <folder>: a folder of launchers already shipped and found clean by antivirus
   programs, each named <key>.exe. The key is of the launcher's sources (apps\clancy-launcher,
@@ -63,14 +63,14 @@ Copy-Item -LiteralPath $exe -Destination $bin -Force
 $target = Join-Path $bin 'shader-replace'
 if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
 Copy-Item -LiteralPath $replace -Destination $target -Recurse
-Copy-Item -LiteralPath $launcher -Destination (Join-Path $Out 'Clancy Launcher.exe') -Force
-$launcherFiles = 'Clancy.cmd', 'nvidia-shader-heap.cmd' | ForEach-Object { Join-Path $repo "launcher\$_" }
+Copy-Item -LiteralPath $launcher -Destination (Join-Path $Out 'ViceForge Launcher.exe') -Force
+$launcherFiles = 'ViceForge.cmd', 'nvidia-shader-heap.cmd' | ForEach-Object { Join-Path $repo "launcher\$_" }
 Copy-Item -LiteralPath $launcherFiles -Destination $Out -Force
 # The license (GPL-3.0-or-later) and where the code came from, with every copy.
 Copy-Item -LiteralPath (Join-Path $repo 'LICENSE'), (Join-Path $repo 'NOTICE'), (Join-Path $repo 'VERSION') -Destination $Out -Force
 
 $agility = @'
-Clancy Launcher.exe (in the folder above) puts them here: it downloads them
+ViceForge Launcher.exe (in the folder above) puts them here: it downloads them
 from nuget.org and checks their SHA-256 and Microsoft's signature. By hand:
 D3D12Core.dll and d3d12SDKLayers.dll of Microsoft's Agility SDK
 1.620.2: the NuGet package Microsoft.Direct3D.D3D12, version 1.620.2
@@ -78,7 +78,7 @@ D3D12Core.dll and d3d12SDKLayers.dll of Microsoft's Agility SDK
 build\native\bin\x64 inside the .nupkg (a zip). Without them no device is made.
 '@
 $fsr = @'
-Optional. Clancy Launcher.exe (in the folder above) puts them here: it
+Optional. ViceForge Launcher.exe (in the folder above) puts them here: it
 downloads them from AMD's GitHub and checks their SHA-256 and AMD's signature. By hand,
 for FSR as anti-aliasing: amd_fidelityfx_loader_dx12.dll and
 amd_fidelityfx_upscaler_dx12.dll (and amd_fidelityfx_framegeneration_dx12.dll
@@ -90,16 +90,17 @@ Without them the game's own anti-aliasing is used.
 [IO.File]::WriteAllText((Join-Path $bin 'fsr\WHAT-GOES-HERE.txt'), $fsr)
 
 $readme = @'
-Clancy - how to install and play   (em portugues: LEIA-ME.txt)
-================================
+ViceForge - how to install and play   (em portugues: LEIA-ME.txt)
+===================================
 
-Clancy runs the Xbox Series game on Windows, using YOUR copy of the game
-(the folder with game_scarlett_master.exe). The game is not included.
+ViceForge is an optimized fork of Clancy (GPL-3.0-or-later; see NOTICE) that
+runs an Xbox Series title natively on Windows (Direct3D 12), using YOUR copy
+of the game (the folder with game_scarlett_master.exe). The game is not included.
 
-1. Double-click  Clancy Launcher.exe
-   The first time it asks to download DirectX 12 (from Microsoft) and FSR
-   (from AMD), and checks the files are the genuine ones. Answer Yes.
-   You only do this once.
+1. Double-click  ViceForge Launcher.exe
+   The first time it asks to download DirectX 12 Agility SDK (from Microsoft)
+   and FSR (from AMD), and checks each file's SHA-256 and digital signature.
+   Answer Yes. You only do this once.
 
 2. NVIDIA cards only (GeForce GTX / RTX) - DO NOT SKIP:
    right-click  nvidia-shader-heap.cmd  > Run as administrator, once.
@@ -107,25 +108,24 @@ Clancy runs the Xbox Series game on Windows, using YOUR copy of the game
    the game closes after a while with "Device Lost" (0x887A0005).
    AMD and Intel cards skip this step.
 
-3. In the Clancy Launcher window, on the "Game" page, press "Browse..." and pick the folder of your copy of
-   the game. In the "Status" panel every dot should turn green.
+3. In the ViceForge Launcher window, on the "Home" page, press "Browse..."
+   and pick the folder of your copy of the game. In the "Status" panel every
+   required dot should turn green.
 
 4. Press  PLAY
 
-   The first time takes 10 to 30 minutes: Clancy prepares the game's shaders
+   The first time takes 10 to 30 minutes: the layer prepares the game's shaders
    for your graphics card (a counter shows at the top of the window). This
    happens only once; afterwards the game starts in seconds.
 
 If Windows says "Windows protected your PC": click "More info", then
 "Run anyway".
 
-In the game: F10 opens Clancy's menu, F9 shows the performance panel.
+In the game: F10 opens the settings menu, F9 shows the performance panel.
 Your saves stay in the data\ folder here.
-
-Full guide and help: https://github.com/ka1qux/clancy-larp#install-and-play
 '@
 [IO.File]::WriteAllText((Join-Path $Out 'README.txt'), $readme)
 # The same in Portuguese, UTF-8 with a byte-order mark so Notepad shows its accents.
 $leia = [IO.File]::ReadAllText((Join-Path $repo 'launcher\LEIA-ME.txt'), [Text.Encoding]::UTF8)
 [IO.File]::WriteAllText((Join-Path $Out 'LEIA-ME.txt'), $leia, [Text.UTF8Encoding]::new($true))
-"Ready: $Out (Clancy Launcher.exe there offers the DLLs at its first open)"
+"Ready: $Out (ViceForge Launcher.exe there offers the DLLs at its first open)"

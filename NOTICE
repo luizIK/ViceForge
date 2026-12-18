@@ -1,3 +1,29 @@
+ViceForge: origin of the code and notices
+=========================================
+
+ViceForge is an independent, performance-focused fork of Clancy
+(https://github.com/ka1qux/clancy-larp, v1.9.8), distributed under the
+GNU General Public License, version 3 or (at your option) any later version.
+See LICENSE.
+
+Changes introduced in ViceForge (on top of Clancy 1.9.8) include:
+- Native MVFG v2–v7 frame generation shader and HUD-less translucent interface
+  compositing (crates/clancy-gpu/src/mvfg.hlsl, dlssfg.rs).
+- 8 GB VRAM and frame-pacing optimizations: separated CPU/GPU streaming budget
+  with category preservation (pager.rs), 3-tier paced texture heap compaction
+  (mips.rs, texheap.rs), adaptive RT BLAS compaction and compact slabs (rt.rs,
+  hostmem.rs), pooled L0 buffer-object spill (host.rs, shadow.rs), output FPS
+  limiter for frame generation (CLANCY_OUTPUT_FPS), and CPU contention tuning.
+- Native "Quit to Desktop" integration in the in-game pause menu and F10 menu
+  using clean Xbox lifecycle shutdown (overlay/pausebar.rs, pausequit.rs).
+- ViceForge Launcher UI, theming, live telemetry strip, session log rotation,
+  and removal of upstream Clancy branding, donation links, Discord links, and
+  upstream auto-updater (apps/clancy-launcher).
+
+Below is the complete upstream NOTICE from Clancy, preserved in full:
+
+------------------------------------------------------------------------------
+
 Clancy: origin of the code and notices
 ======================================
 

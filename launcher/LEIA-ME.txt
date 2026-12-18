@@ -1,13 +1,15 @@
-Clancy - como instalar e jogar
-==============================
+ViceForge - como instalar e jogar
+=================================
 
-O Clancy roda o jogo de Xbox Series no Windows, usando a SUA cópia do jogo
-(a pasta que tem o game_scarlett_master.exe). O jogo não vem junto.
+O ViceForge é um fork otimizado do Clancy (GPL-3.0-or-later; veja NOTICE)
+que roda um título de Xbox Series nativamente no Windows (Direct3D 12),
+usando a SUA cópia do jogo (a pasta com game_scarlett_master.exe).
+O jogo não vem incluído.
 
-1. Dê dois cliques em  Clancy Launcher.exe
-   Na primeira vez ele pergunta se pode baixar o DirectX 12 (da Microsoft) e
-   o FSR (da AMD), e confere se os arquivos são os originais. Responda Sim.
-   Só precisa fazer isso uma vez.
+1. Dê dois cliques em  ViceForge Launcher.exe
+   Na primeira vez ele pergunta se pode baixar o DirectX 12 Agility SDK
+   (da Microsoft) e o FSR (da AMD), conferindo o SHA-256 e a assinatura
+   digital de cada arquivo. Responda Sim. Só precisa fazer isso uma vez.
 
 2. Só placas NVIDIA (GeForce GTX / RTX) - NÃO PULE:
    clique com o botão direito em  nvidia-shader-heap.cmd  > Executar como
@@ -15,19 +17,18 @@ O Clancy roda o jogo de Xbox Series no Windows, usando a SUA cópia do jogo
    clancy.exe para 2048 MB. Sem isso o jogo fecha depois de um tempo com
    "Device Lost" (0x887A0005). Placas AMD e Intel pulam este passo.
 
-3. Na janela do Clancy Launcher, na página "Jogo", clique em "Procurar..." e escolha a pasta da sua cópia
-   do jogo. No painel "Status", todas as bolinhas devem ficar verdes.
+3. Na janela do ViceForge Launcher, na página "Início", clique em "Procurar..."
+   e escolha a pasta da sua cópia do jogo. No painel "Status", todas as
+   bolinhas obrigatórias devem ficar verdes.
 
 4. Aperte  JOGAR
 
-   A primeira vez demora de 10 a 30 minutos: o Clancy prepara os shaders do
-   jogo para a sua placa de vídeo (há um contador no topo da janela). Isso só
-   acontece uma vez; depois o jogo abre em segundos.
+   A primeira vez demora de 10 a 30 minutos: a camada prepara todos os shaders
+   do jogo para a sua placa de vídeo (há um contador no topo da janela). Isso
+   só acontece uma vez; depois o jogo abre em segundos.
 
 Se o Windows mostrar "O Windows protegeu o computador": clique em
 "Mais informações" e depois em "Executar assim mesmo".
 
-No jogo: F10 abre o menu do Clancy, F9 mostra o desempenho.
+No jogo: F10 abre o menu de configurações, F9 mostra o painel de desempenho.
 Os seus saves ficam na pasta data\ daqui.
-
-Guia completo e ajuda: https://github.com/ka1qux/clancy-larp/blob/main/README.pt-BR.md
