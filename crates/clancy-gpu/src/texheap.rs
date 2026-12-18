@@ -415,11 +415,16 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
 /// 31 heaps held 182 MB free (18%) while it did.
 pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
     let free = heaps.saturating_sub(taken);
-    block != 0 && free >= block * COMPACT_SLACK_BLOCKS && (card_over || free * 4 >= heaps)
+    // Keep at least upstream's 96 MiB slack floor even with smaller 16 MiB heaps
+    // (`CLANCY_TEXHEAP_MB=16`) so compaction does not thrash when VRAM sits near target.
+    let slack = block.saturating_mul(COMPACT_SLACK_BLOCKS).max(COMPACT_SLACK_MIN_BYTES);
+    block != 0 && free >= slack && (card_over || free * 4 >= heaps)
 }
 
 /// [`compaction_wanted`]'s free space, in heaps.
 const COMPACT_SLACK_BLOCKS: u64 = 3;
+/// Minimum free-space floor for [`compaction_wanted`] (3 × 32 MiB upstream slack).
+const COMPACT_SLACK_MIN_BYTES: u64 = 96 << 20;
 
 #[cfg(test)]
 mod tests {
@@ -519,6 +524,19 @@ mod tests {
         // The allocator's own slack is never moved for.
         assert!(!compaction_wanted(40 * B, 38 * B, B, true));
         assert!(!compaction_wanted(10 * B, 0, 0, true));
+    }
+
+    #[test]
+    fn smaller_heaps_keep_the_minimum_slack_floor() {
+        const B16: u64 = 16 << 20;
+        // 3 × 16 MiB (48 MiB) or 5 × 16 MiB (80 MiB) stays under the 96 MiB floor even over target.
+        assert!(!compaction_wanted(60 * B16, 57 * B16, B16, true));
+        assert!(!compaction_wanted(60 * B16, 55 * B16, B16, true));
+        // 6 × 16 MiB (96 MiB) meets the floor when over target.
+        assert!(compaction_wanted(60 * B16, 54 * B16, B16, true));
+        // Under target it still waits for a quarter of the heaps.
+        assert!(!compaction_wanted(60 * B16, 54 * B16, B16, false));
+        assert!(compaction_wanted(60 * B16, 45 * B16, B16, false));
     }
 
     unsafe extern "C" {

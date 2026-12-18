@@ -1952,13 +1952,53 @@ fn compaction_asked(variable: Option<&str>, rdna4: bool) -> bool {
 static PREBUILT_COMPACTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// The most prebuilt structures compacted ahead of one top-level build, so that a burst of
-/// rehydrates (a drawable streamed in) spreads its copies over a few builds. On small-VRAM
-/// cards compact twice as fast so uncompacted temporary slabs empty sooner.
+/// rehydrates (a drawable streamed in) spreads its copies smoothly over frames instead of
+/// stalling one graphics submission with 100+ `CopyRaytracingAccelerationStructure` dispatches
+/// and UAV barriers (`CLANCY_RT_COMPACT_MOST` overrides).
 const COMPACT_MOST: usize = 64;
-const COMPACT_MOST_SMALL: usize = 128;
+const COMPACT_MOST_SMALL: usize = 32;
+/// Compacted output byte budget per top-level build (always allowing at least one structure so
+/// oversized BLASes still compact).
+const COMPACT_MOST_BYTES: u64 = 8 << 20;
+
+fn parse_compact_most(env: Option<&str>, small_card: bool) -> usize {
+    if let Some(n) = env.and_then(|v| v.trim().parse::<usize>().ok()) {
+        return n.clamp(1, 256);
+    }
+    if small_card { COMPACT_MOST_SMALL } else { COMPACT_MOST }
+}
 
 fn compact_most() -> usize {
-    if crate::cardmem::small_card().unwrap_or(false) { COMPACT_MOST_SMALL } else { COMPACT_MOST }
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let small = crate::cardmem::small_card().unwrap_or(false);
+        let n = parse_compact_most(std::env::var("CLANCY_RT_COMPACT_MOST").ok().as_deref(), small);
+        tracing::info!(most = n, max_mb = COMPACT_MOST_BYTES >> 20, small_vram = small, "host ray tracing: prebuilt compaction cap per TLAS build (CLANCY_RT_COMPACT_MOST)");
+        n
+    })
+}
+
+/// Picks up to `max_count` prebuilt compaction candidates whose combined compacted size stays
+/// within `max_bytes`, always admitting at least one candidate so a single oversized BLAS is
+/// never starved.
+fn pick_compactions(
+    candidates: impl IntoIterator<Item = (u64, u64)>,
+    max_count: usize,
+    max_bytes: u64,
+) -> Vec<(u64, u64)> {
+    let mut picked = Vec::new();
+    let mut bytes = 0u64;
+    for (at, size) in candidates {
+        if picked.len() >= max_count {
+            break;
+        }
+        if !picked.is_empty() && bytes.saturating_add(size) > max_bytes {
+            break;
+        }
+        bytes = bytes.saturating_add(size);
+        picked.push((at, size));
+    }
+    picked
 }
 
 /// A prebuilt structure's compaction, its copy recorded on a list: the range it is read from
@@ -2039,21 +2079,44 @@ impl Drop for Landed {
 /// finished; a list reset without one lets the marks and the new ranges go, and the structures
 /// may be taken again.
 fn start_compactions(l: &HostList, sized: Vec<(u64, u64)>) -> Vec<Arc<Compaction>> {
-    let mut started = Vec::new();
+    // Allocate destination leases outside `map()` lock first (creating a new
+    // slab must never hold `MAP`), then register all of them in a single `map()`
+    // write-lock acquisition instead of once per BLAS.
+    let mut leases = Vec::with_capacity(sized.len());
     for (at, size) in sized {
-        // (outside the map's lock: it may make a slab; use the dedicated compacted slab pool so
-        // permanent compacted BLASes never pin temporary uncompacted slabs in VRAM)
         let Some(new) = Lease::take_compacted(size) else { break };
-        let mut m = map();
-        // (looked at again: the map was let go since)
-        let Some(s) = m.as_mut().and_then(|m| m.get_mut(&at)).filter(|s| s.compaction_size() == Some(size)) else {
-            continue;
-        };
-        let Some(old) = s.lease.clone() else { continue };
-        let c = Arc::new(Compaction { at, old, new: Arc::new(new), size });
-        s.compacting = Arc::downgrade(&c);
-        started.push(c);
+        leases.push((at, size, new));
     }
+    if leases.is_empty() {
+        return Vec::new();
+    }
+    let mut started = Vec::with_capacity(leases.len());
+    let mut unused = Vec::new();
+    {
+        let mut m = map();
+        if let Some(m) = m.as_mut() {
+            for (at, size, new) in leases {
+                // (looked at again: the map was let go since)
+                let Some(s) = m.get_mut(&at).filter(|s| s.compaction_size() == Some(size)) else {
+                    unused.push(new);
+                    continue;
+                };
+                let Some(old) = s.lease.clone() else {
+                    unused.push(new);
+                    continue;
+                };
+                let c = Arc::new(Compaction { at, old, new: Arc::new(new), size });
+                s.compacting = Arc::downgrade(&c);
+                started.push(c);
+            }
+        } else {
+            for (_, _, new) in leases {
+                unused.push(new);
+            }
+        }
+    }
+    // Drop unused leases outside `map()` lock so `Lease::drop` never nests locks.
+    drop(unused);
     if !started.is_empty() {
         // (held until the list's reset, and by its submissions until they have finished)
         l.hold(Box::new(started.clone()));
@@ -2075,12 +2138,17 @@ fn compact_prebuilt(l: &crate::host::HostList) {
         return;
     }
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return };
-    let wanted: Vec<(u64, u64)> = map_read()
-        .iter()
-        .flat_map(|m| m.iter())
-        .filter_map(|(&at, s)| s.compaction_size().map(|n| (at, n)))
-        .take(compact_most())
-        .collect();
+    let wanted: Vec<(u64, u64)> = {
+        let guard = map_read();
+        pick_compactions(
+            guard
+                .iter()
+                .flat_map(|m| m.iter())
+                .filter_map(|(&at, s)| s.compaction_size().map(|n| (at, n))),
+            compact_most(),
+            COMPACT_MOST_BYTES,
+        )
+    };
     if wanted.is_empty() {
         return;
     }
@@ -2149,6 +2217,25 @@ fn unbuilt_structures_are_skipped_on_amd_unless_asked_otherwise() {
     assert!(skip_unbuilt_on(false, Some("1")));
     assert!(skip_unbuilt_on(true, Some("other")));
     assert!(!skip_unbuilt_on(false, Some("other")));
+}
+
+#[test]
+fn prebuilt_compaction_picker_enforces_count_and_byte_caps() {
+    assert_eq!(parse_compact_most(None, true), COMPACT_MOST_SMALL);
+    assert_eq!(parse_compact_most(None, false), COMPACT_MOST);
+    assert_eq!(parse_compact_most(Some("48"), true), 48);
+    assert_eq!(parse_compact_most(Some("0"), true), 1);
+    assert_eq!(parse_compact_most(Some("999"), true), 256);
+
+    // Byte cap stops before exceeding budget, while always taking at least one oversized BLAS.
+    let big = vec![(1, 12 << 20), (2, 1 << 20)];
+    assert_eq!(pick_compactions(big, 32, 8 << 20), vec![(1, 12 << 20)]);
+
+    let mixed = vec![(1, 3 << 20), (2, 3 << 20), (3, 3 << 20), (4, 1 << 20)];
+    assert_eq!(pick_compactions(mixed, 32, 8 << 20), vec![(1, 3 << 20), (2, 3 << 20)]);
+
+    let small = vec![(1, 256), (2, 256), (3, 256)];
+    assert_eq!(pick_compactions(small, 2, 8 << 20), vec![(1, 256), (2, 256)]);
 }
 
 /// A dispatch of program `hash` dropped by [`skip_unbuilt`]: said once a program.
@@ -2262,46 +2349,46 @@ impl Lease {
 
     /// A range for a structure of `size` bytes: in the first slab with room, else in a new one;
     /// over half a slab, a slab of its own. `None` when no buffer could be made (counted).
+    /// Releases the slab pool lock while creating a new slab buffer so recording threads are not
+    /// blocked on D3D12 allocation calls.
     fn take_in(size: u64, compacted: bool) -> Option<Lease> {
         let len = size.max(1).next_multiple_of(256);
         let slab_bytes = slab_size();
         let slab_own = slab_bytes / 2;
-        let mut s = slabs(compacted);
-        let found = if len > slab_own {
-            None
-        } else {
-            s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
-        };
-        let (id, at) = match found {
-            Some(f) => f,
-            None => {
-                let whole = if len > slab_own { len } else { slab_bytes };
-                let label = if compacted { "ray tracing compacted prebuilt structures" } else { "ray tracing prebuilt structures" };
-                let (resource, _) = structure_buffer(whole, label, false)?;
-                crate::host::name(&resource, || {
-                    if compacted {
-                        "host ray tracing: compacted prebuilt structures".into()
-                    } else {
-                        "host ray tracing: prebuilt structures".into()
-                    }
-                });
-                // SAFETY: a live buffer.
-                let gpu = unsafe { resource.GetGPUVirtualAddress() };
-                let mut free = Runs::new(whole);
-                let at = free.take(len)?;
-                let id = s.next;
-                s.next += 1;
-                s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: 0 });
-                C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
-                (id, at)
+        if len <= slab_own {
+            let mut s = slabs(compacted);
+            if let Some((id, at)) = s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at))) {
+                let b = s.by_id.get_mut(&id)?;
+                b.used += len;
+                let (resource, gpu) = (b.resource.clone(), b.gpu + at);
+                s.leases += 1;
+                s.leased += len;
+                return Some(Lease { slab: id, compacted, at, len, resource, gpu });
             }
-        };
-        let b = s.by_id.get_mut(&id)?;
-        b.used += len;
-        let (resource, gpu) = (b.resource.clone(), b.gpu + at);
+        }
+        let whole = if len > slab_own { len } else { slab_bytes };
+        let label = if compacted { "ray tracing compacted prebuilt structures" } else { "ray tracing prebuilt structures" };
+        let (resource, _) = structure_buffer(whole, label, false)?;
+        crate::host::name(&resource, || {
+            if compacted {
+                "host ray tracing: compacted prebuilt structures".into()
+            } else {
+                "host ray tracing: prebuilt structures".into()
+            }
+        });
+        // SAFETY: a live buffer.
+        let gpu = unsafe { resource.GetGPUVirtualAddress() };
+        let mut free = Runs::new(whole);
+        let at = free.take(len)?;
+        let mut s = slabs(compacted);
+        let id = s.next;
+        s.next += 1;
+        let lease_resource = resource.clone();
+        s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: len });
         s.leases += 1;
         s.leased += len;
-        Some(Lease { slab: id, compacted, at, len, resource, gpu })
+        C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
+        Some(Lease { slab: id, compacted, at, len, resource: lease_resource, gpu: gpu + at })
     }
 }
 

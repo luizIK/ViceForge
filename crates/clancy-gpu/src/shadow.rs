@@ -2550,7 +2550,7 @@ impl Shadow {
         // so they stay zero-staging without pushing VRAM past WDDM budget.
         let mapped = upload_mapped_for(size);
         let l0_spill = if mapped.is_none() && bufobj_l0_spill() {
-            host()?.shared_buffer(crate::hostmem::Pool::Copies, size)
+            host()?.shared_buffer_pooled(crate::hostmem::Pool::Copies, size)
         } else {
             None
         };

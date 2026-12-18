@@ -19034,6 +19034,35 @@ impl Host {
         self.shared_buffer(pool, size)
     }
 
+    /// [`Host::shared_buffer`] cut from a shared L0 heap (`crate::heaps`,
+    /// [`crate::heaps::Kind::Shared`]) and zeroed on write-back CPU memory so
+    /// high-churn L0-spilled buffer objects avoid per-buffer WDDM
+    /// `CreateCommittedResource` allocations and teardowns; falls back to
+    /// committed [`Host::shared_buffer`] when larger than a heap piece or when
+    /// placement fails.
+    #[track_caller]
+    pub(crate) fn shared_buffer_pooled(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let bytes = size.max(1);
+        if let Some(buffer) = crate::heaps::buffer(
+            &self.device,
+            crate::heaps::Kind::Shared,
+            pool,
+            bytes,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ) {
+            let mut data = std::ptr::null_mut();
+            // SAFETY: a live buffer in L0 write-back memory the CPU maps,
+            // mapped whole and zeroed to match a committed buffer's contract.
+            if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_ok() && !data.is_null() {
+                // SAFETY: `data` points to `bytes` writable bytes mapped above.
+                unsafe { std::ptr::write_bytes(data.cast::<u8>(), 0, bytes as usize) };
+                return Some((buffer, data.cast()));
+            }
+        }
+        self.shared_buffer(pool, size)
+    }
+
     /// A buffer in system memory the CPU maps and shaders read and write,
     /// counted in `pool` (`crate::hostmem`); committed, so zeroed.
     #[track_caller]

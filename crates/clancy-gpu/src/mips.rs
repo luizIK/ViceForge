@@ -505,6 +505,7 @@ struct Mips {
     /// By the address of their bytes.
     buffers: BTreeMap<usize, Buffer>,
     store: Store,
+    compact_pacer: CompactPacer,
 }
 
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
@@ -2007,12 +2008,22 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
-/// The store's look at the card's memory once a submission
-/// (`Host::mips_send`), and the heaps' compaction ([`compact`]).
+/// The store's look at the card's memory once a frame (`Host::mips_send`),
+/// and the heaps' paced compaction ([`compact`]). Skipping duplicate calls
+/// within the same frame avoids taking the global `MIPS` lock 25-40 times per
+/// frame on the submission thread while streaming threads are active.
 pub(crate) fn submission() {
+    let frame = crate::frame::current();
+    if frame == 0 {
+        return;
+    }
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+    if LAST_FRAME.load(Relaxed) == frame || LAST_FRAME.swap(frame, Relaxed) == frame {
+        return;
+    }
     with_mips(|m| {
         m.store.trim();
-        compact(m);
+        compact(m, frame);
     });
 }
 
@@ -2046,19 +2057,63 @@ pub(crate) fn submission() {
 // (`object_asked`: the object has the texture itself) and its upload has
 // gone. Textures of several planes are left where they are.
 
-/// The most bytes and textures moved at one look.
-const COMPACT_MOST_BYTES: u64 = 32 << 20;
-const COMPACT_MOST_TEXTURES: usize = 48;
+/// The most bytes and textures moved at one look: smoothed so a single frame
+/// never receives a 32+ MiB copy/descriptor burst while still sustaining up to
+/// ~88 MiB/s of background defragmentation when VRAM is tight.
+const COMPACT_MOST_BYTES: u64 = 8 << 20;
+const COMPACT_MOST_TEXTURES: usize = 12;
 /// The most sparse heaps looked at, and what a heap holds at most to be one
 /// (thousandths of its size).
 const COMPACT_HEAPS: usize = 64;
 const SPARSE_MILLI: u64 = 500;
-/// Submissions between two looks.
-const COMPACT_EVERY: u64 = 4;
+/// Frames between compaction looks under target and past target.
+const COMPACT_EVERY_FRAMES: u64 = 4;
+const COMPACT_EVERY_FRAMES_OVER: u64 = 2;
+/// Base cooldown (in frames) when a compaction look makes no progress (all
+/// candidates refused with `no_room` or nothing movable), doubling up to
+/// [`COMPACT_MAX_COOLDOWN_FRAMES`] so stuck heaps do not rescan `m.slots`
+/// every frame.
+const COMPACT_STALL_COOLDOWN_FRAMES: u64 = 15;
+const COMPACT_MAX_COOLDOWN_FRAMES: u64 = 120;
+const COMPACT_MAX_BACKOFF_SHIFT: u32 = 3;
 /// Relocations refused in a look before it ends (no room in fuller heaps).
 const COMPACT_MOST_REFUSED: u32 = 4;
 
-static COMPACT_LOOKS: AtomicU64 = AtomicU64::new(0);
+/// Frame-based pacer with exponential backoff for [`compact`].
+#[derive(Default)]
+struct CompactPacer {
+    next_frame: u64,
+    stalls: u32,
+}
+
+impl CompactPacer {
+    /// Whether `frame` is eligible to inspect heaps and compact.
+    fn due(&self, frame: u64) -> bool {
+        frame != 0 && frame >= self.next_frame
+    }
+
+    /// Heaps did not need compaction on `frame`: reset stall backoff and check
+    /// again after a brief cadence so we do not query D3D12MA every frame.
+    fn not_wanted(&mut self, frame: u64) {
+        self.stalls = 0;
+        self.next_frame = frame.saturating_add(COMPACT_EVERY_FRAMES_OVER);
+    }
+
+    /// Records the outcome of a compaction look on `frame`.
+    fn finish(&mut self, frame: u64, card_over: bool, moved: usize, dropped: u64) {
+        if moved > 0 || dropped > 0 {
+            self.stalls = 0;
+            let step = if card_over { COMPACT_EVERY_FRAMES_OVER } else { COMPACT_EVERY_FRAMES };
+            self.next_frame = frame.saturating_add(step);
+        } else {
+            let shift = self.stalls.min(COMPACT_MAX_BACKOFF_SHIFT);
+            self.stalls = self.stalls.saturating_add(1).min(COMPACT_MAX_BACKOFF_SHIFT + 1);
+            let cooldown = (COMPACT_STALL_COOLDOWN_FRAMES << shift).min(COMPACT_MAX_COOLDOWN_FRAMES);
+            self.next_frame = frame.saturating_add(cooldown);
+        }
+    }
+}
+
 /// Since the start: textures moved and their bytes, kept ones dropped from
 /// sparse heaps, moves refused.
 static COMPACTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -2097,11 +2152,8 @@ fn compact_on() -> bool {
 }
 
 /// One look of the compaction (comment above), under the handles' lock.
-fn compact(m: &mut Mips) {
-    if !compact_on() {
-        return;
-    }
-    if !COMPACT_LOOKS.fetch_add(1, Relaxed).is_multiple_of(COMPACT_EVERY) {
+fn compact(m: &mut Mips, frame: u64) {
+    if !compact_on() || !m.compact_pacer.due(frame) {
         return;
     }
     let (Some([_, pooled, all]), Some([_, taken_all])) = (crate::texheap::blocks(), crate::texheap::bytes()) else {
@@ -2114,16 +2166,17 @@ fn compact(m: &mut Mips) {
     // for even where it is a small share of them.
     let card_over = crate::cardmem::figures().is_some_and(|f| f.used > f.target());
     if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over) {
+        m.compact_pacer.not_wanted(frame);
         return;
     }
     let Some((sparse, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return };
     if sparse.is_empty() || free == 0 {
+        m.compact_pacer.finish(frame, card_over, 0, 0);
         return;
     }
     let Some(host) = crate::host::host() else { return };
     let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
     // Kept textures there go first: nothing shows them.
-    let frame = crate::frame::current();
     let dropped = m.store.drop_where(frame, |s| rank(s.hosted.heap()).is_some());
     COMPACTED[2].fetch_add(dropped, Relaxed);
     // The shown textures there, by texture: the handles showing each.
@@ -2201,6 +2254,7 @@ fn compact(m: &mut Mips) {
     }
     COMPACTED[0].fetch_add(moved as u64, Relaxed);
     COMPACTED[1].fetch_add(bytes, Relaxed);
+    m.compact_pacer.finish(frame, card_over, moved, dropped);
 }
 
 /// The compaction since the start (the budget's line, `crate::cardmem`):
@@ -3354,5 +3408,54 @@ mod make_ahead_tests {
         drop(strong);
         assert_eq!(weak.strong_count(), 0);
         assert!(!make_ahead_of(&weak, |_| false, |_| panic!("a texture let go is never made")));
+    }
+}
+
+#[cfg(test)]
+mod compact_pacer_tests {
+    use super::{
+        COMPACT_EVERY_FRAMES, COMPACT_EVERY_FRAMES_OVER, COMPACT_MAX_COOLDOWN_FRAMES,
+        COMPACT_STALL_COOLDOWN_FRAMES, CompactPacer,
+    };
+
+    #[test]
+    fn paces_by_frame_and_backs_off_when_stalled() {
+        let mut p = CompactPacer::default();
+        assert!(!p.due(0), "frame 0 is skipped during boot");
+        assert!(p.due(1));
+
+        // Progress under target waits COMPACT_EVERY_FRAMES.
+        p.finish(10, false, 4, 0);
+        assert!(!p.due(10));
+        assert!(!p.due(10 + COMPACT_EVERY_FRAMES - 1));
+        assert!(p.due(10 + COMPACT_EVERY_FRAMES));
+
+        // Progress past target waits COMPACT_EVERY_FRAMES_OVER.
+        p.finish(20, true, 0, 2);
+        assert!(!p.due(20 + COMPACT_EVERY_FRAMES_OVER - 1));
+        assert!(p.due(20 + COMPACT_EVERY_FRAMES_OVER));
+
+        // Consecutive stalled looks back off exponentially up to the cap.
+        let mut f = 100;
+        for expected in [
+            COMPACT_STALL_COOLDOWN_FRAMES,
+            COMPACT_STALL_COOLDOWN_FRAMES * 2,
+            COMPACT_STALL_COOLDOWN_FRAMES * 4,
+            COMPACT_MAX_COOLDOWN_FRAMES,
+            COMPACT_MAX_COOLDOWN_FRAMES,
+        ] {
+            p.finish(f, true, 0, 0);
+            assert!(!p.due(f + expected - 1));
+            assert!(p.due(f + expected));
+            f += expected;
+        }
+
+        // Progress or not_wanted resets backoff immediately.
+        p.finish(f, true, 1, 0);
+        assert!(p.due(f + COMPACT_EVERY_FRAMES_OVER));
+        p.finish(f + 10, true, 0, 0);
+        assert!(!p.due(f + 10 + COMPACT_STALL_COOLDOWN_FRAMES - 1));
+        p.not_wanted(f + 50);
+        assert!(p.due(f + 50 + COMPACT_EVERY_FRAMES_OVER));
     }
 }
