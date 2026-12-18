@@ -23,6 +23,12 @@ SHA-256 dos binários:
 | clancy-mvfg-v4.exe | patches/mvfg-v4.hlsl | ade2dbbc6160e5dd90f11182a0dc2d1fc13494748e08d3db1778e952c5a94cb5 |
 | clancy-mvfg-v5.exe | patches/mvfg-v5.hlsl | a3d4ff749c7a868b6ac6514e9f35ebd07fe683eeff0d1342fd7efffee6be4838 |
 
+## Próxima versão (ainda sem release) — OptiScaler no pacote completo
+- **OptiScaler v10 + FixFel + MFG Unlocker no repositório (`third_party/optiscaler/`)**: o pacote "Optiscaler v10 — FixFel & MFGUnlocker" v2 do xnake1, já na forma do `bin\` do jogo (`d3d12.dll`, pasta `OptiScaler\` com os plugins), com o `OptiScaler.ini` do ViceForge para AMD (FSR 3.1, FG 3x, Anti-Lag 2, menu na tecla Delete), um `OptiScaler-NVIDIA.ini` (DLSS, `XeFGFlipQueue=off`, `FTInput=auto`) e as licenças de tudo em `bin\Licenses`. O `.gitignore` libera binários só nessa pasta. Fora do pacote do xnake1 ficam os arquivos de Vulkan, os `.bat` e o `dlssg_to_fsr3_amd_is_better.dll` (não usado com `FGInput=upscaler` / `FGOutput=xefg`). Detalhes, origem e SHA-256 em `third_party/optiscaler/README.md`.
+- **Dois zips na release (`tools/package.ps1 -Zip`)**: `ViceForge-<versão>-completo.zip` para a primeira instalação, com o OptiScaler, e `ViceForge-<versão>.zip` para a atualização, sem ele. O auto-updater continua baixando o `ViceForge-<versão>.zip` (mesmo nome de antes, então os launchers 4.0.7 já instalados seguem atualizando), e as atualizações não baixam o OptiScaler (~240 MB) de novo nem sobrescrevem o `OptiScaler.ini` do jogador. Novo `-OptiScaler` põe o OptiScaler na pasta `-Out`, mantendo um `OptiScaler*.ini` que já esteja lá.
+- **Zips com `/` nos caminhos**: os dois são montados entrada por entrada (`System.IO.Compression`), com `/` como o formato zip pede; o `Compress-Archive` do Windows PowerShell 5.1 gravava `bin\clancy.exe`, que o 7-Zip e outros programas extraem como um arquivo só com a barra no nome.
+- `README.md`, `README.pt-BR.md` e o `LEIA-ME.txt` do pacote explicam qual zip baixar e como usar o OptiScaler (tecla Delete, Frame Generation do launcher desligado, troca para NVIDIA).
+
 ## 4.0.7 — 18/12/2026
 Integração oficial do **ViceForge Launcher** com o repositório GitHub **`https://github.com/luizIK/ViceForge`**:
 - **Envio de logs e issues para o GitHub mantendo o `.zip` local (`services.rs`, `ui/page_tools.rs`, `ui/mod.rs`)**:

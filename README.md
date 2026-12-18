@@ -8,7 +8,7 @@
 > **Origin & License:** **ViceForge** is an independent fork of **[Clancy](https://github.com/ka1qux/clancy-larp)** (based on v1.9.8), licensed under **GNU GPL-3.0-or-later** ([LICENSE](LICENSE)). Full upstream credits and lineage (Clancy, VIctory, larp, larp-amd, jaxe, Darner, VODKA, and contributors) are preserved in [NOTICE](NOTICE).
 
 > [!CAUTION]
-> **This repository contains no game files, code, or proprietary assets.** You must supply your own copy of the Xbox Series title (`game_scarlett_master.exe`). ViceForge is not affiliated with or endorsed by the game's developer or publisher.
+> **This repository contains no game files, game code, or game assets.** The only third-party binaries are the OptiScaler frame-generation package in [`third_party/optiscaler`](third_party/optiscaler/README.md), redistributed with its licences. You must supply your own copy of the Xbox Series title (`game_scarlett_master.exe`). ViceForge is not affiliated with or endorsed by the game's developer or publisher.
 
 ---
 
@@ -29,6 +29,15 @@ See [CHANGELOG.md](CHANGELOG.md) for the complete version history from `1.0` thr
 
 ---
 
+## Download
+
+From [Releases](https://github.com/luizIK/ViceForge/releases/latest):
+
+- **First install:** `ViceForge-<version>-completo.zip` — ready to play, with **OptiScaler v10 + FixFel + MFG Unlocker** frame generation already set up ([details and licences](third_party/optiscaler/README.md)). In game, **Delete** opens OptiScaler's menu; keep the launcher's own Frame Generation **off**. NVIDIA cards: delete `bin\OptiScaler.ini` and rename `bin\OptiScaler-NVIDIA.ini` to `OptiScaler.ini`.
+- **Updates:** the launcher downloads `ViceForge-<version>.zip` by itself. It has no OptiScaler, so updates stay small and keep your `OptiScaler.ini`.
+
+---
+
 ## Requirements
 
 | Component | Minimum | Reference Test System |
@@ -39,7 +48,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the complete version history from `1.0` thr
 | **Memory** | 40 GB combined RAM + Windows page file (32 GB RAM recommended) | 32 GB DDR4 |
 | **Game** | Your own copy of the Xbox Series title (`game_scarlett_master.exe`) | — |
 
-Third-party runtime DLLs are **not** included in this repository. On first launch, `ViceForge Launcher.exe` offers to download and verify (SHA-256 + vendor digital signature) the official binaries directly from their publishers:
+Apart from OptiScaler (see [Download](#download)), third-party runtime DLLs are **not** included in this repository. On first launch, `ViceForge Launcher.exe` offers to download and verify (SHA-256 + vendor digital signature) the official binaries directly from their publishers:
 
 - **DirectX 12 Agility SDK 1.620.2** (`bin\D3D12\`, required) — Microsoft (NuGet)
 - **AMD FidelityFX SDK / FSR** (`bin\fsr\`, optional) — AMD
@@ -63,7 +72,8 @@ cargo build --release -p clancy -p clancy-launcher
 $env:RUSTFLAGS = '-C target-cpu=znver3'
 cargo build --release -p clancy -p clancy-launcher
 
-# Package into a ready-to-play folder (add -Zip to generate ViceForge-<version>.zip + .sha256 for GitHub Releases)
+# Package into a ready-to-play folder (add -Zip for the release archives: ViceForge-<version>-completo.zip,
+# the first install with OptiScaler, and ViceForge-<version>.zip, the update; each with its .sha256)
 powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Out C:\Games\ViceForge -Zip
 ```
 

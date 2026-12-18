@@ -32,3 +32,17 @@ Se o Windows mostrar "O Windows protegeu o computador": clique em
 
 No jogo: F10 abre o menu de configurações, F9 mostra o painel de desempenho.
 Os seus saves ficam na pasta data\ daqui.
+
+Frame gen pelo OptiScaler (vem no ViceForge-<versão>-completo.zip)
+------------------------------------------------------------------
+O pacote completo já traz o OptiScaler v10 com FixFel e MFG Unlocker
+(bin\d3d12.dll e a pasta bin\OptiScaler; licenças em bin\Licenses).
+- No jogo, a tecla Delete abre o menu do OptiScaler (multiplicador do
+  frame gen, upscaler, latência).
+- Deixe o Frame Generation do próprio launcher desligado: quem gera os
+  quadros é o OptiScaler.
+- Placas NVIDIA: apague bin\OptiScaler.ini e renomeie
+  bin\OptiScaler-NVIDIA.ini para OptiScaler.ini.
+- As atualizações automáticas do launcher não baixam o OptiScaler de novo
+  e não mexem no seu OptiScaler.ini.
+- Para desligar o OptiScaler: apague bin\d3d12.dll.

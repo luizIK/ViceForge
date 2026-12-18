@@ -10,15 +10,24 @@
     <Out>\bin\fsr\                      optional: AMD FidelityFX (below)
     <Out>\README.txt
 
-  Nothing from the game and no third-party binary is copied: the two folders
-  to fill get a note of where their files come from.
+  Nothing from the game is copied, and of third-party binaries only OptiScaler (below): the
+  two folders to fill get a note of where their files come from.
 
   Usage:  cargo build --release -p clancy -p clancy-launcher
           powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Out C:\Games\ViceForge
           powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Out C:\Games\ViceForge -Zip
 
-  -Zip: also creates ViceForge-<VERSION>.zip and ViceForge-<VERSION>.zip.sha256 beside -Out,
-  ready to upload to GitHub Releases (`luizIK/ViceForge`) for the launcher's auto-updater.
+  -Zip: also creates, beside -Out, the two archives to upload to GitHub Releases (`luizIK/ViceForge`),
+  each with its .sha256:
+    ViceForge-<VERSION>-completo.zip   the first install: -Out and OptiScaler (frame generation,
+                                       third_party\optiscaler\bin into bin\)
+    ViceForge-<VERSION>.zip            the update the launcher's auto-updater downloads: -Out
+                                       without OptiScaler, so an update neither downloads it again
+                                       nor touches the player's OptiScaler.ini
+  Their entries are named with '/' (the zip format's separator), not '\' as Compress-Archive of
+  Windows PowerShell 5.1 names them.
+
+  -OptiScaler: also puts OptiScaler into -Out\bin (an OptiScaler*.ini already there is kept).
 
   -Approved <folder>: a folder of launchers already shipped and found clean by antivirus
   programs, each named <key>.exe. The key is of the launcher's sources (apps\clancy-launcher,
@@ -29,16 +38,44 @@
   it is found clean. A build of the same sources is not the same file (the crates' version is
   in its symbols), hence the folder.
 #>
-param([Parameter(Mandatory = $true)][string]$Out, [string]$Approved, [switch]$Zip)
+param([Parameter(Mandatory = $true)][string]$Out, [string]$Approved, [switch]$Zip, [switch]$OptiScaler)
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $exe = Join-Path $repo 'target\release\clancy.exe'
 $launcher = Join-Path $repo 'target\release\clancy-launcher.exe'
 $replace = Join-Path $repo 'target\shader-replace'
+# OptiScaler v10 + FixFel + MFG Unlocker, laid out as the game's bin\ (third_party\optiscaler\README.md).
+$opti = Join-Path $repo 'third_party\optiscaler\bin'
 if (-not (Test-Path -LiteralPath $exe)) { throw "no ${exe}: run 'cargo build --release -p clancy' first" }
 if (-not (Test-Path -LiteralPath $launcher)) { throw "no ${launcher}: run 'cargo build --release -p clancy-launcher' first" }
 if (-not (Test-Path -LiteralPath $replace)) { throw "no ${replace}: the release build makes it" }
+
+# The files under $Root, each with its zip entry name: $Prefix and the path below $Root with '/'.
+function Get-Entries([string]$Root, [string]$Prefix) {
+    $rootFull = (Resolve-Path -LiteralPath $Root).ProviderPath.TrimEnd('\')
+    Get-ChildItem -LiteralPath $rootFull -Recurse -File | ForEach-Object {
+        [pscustomobject]@{ Path = $_.FullName; Name = $Prefix + $_.FullName.Substring($rootFull.Length + 1).Replace('\', '/') }
+    }
+}
+
+# A zip of $Entries at $ZipPath, and its .sha256 beside it (the auto-updater checks it).
+function New-ReleaseZip([string]$ZipPath, $Entries) {
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    if (Test-Path -LiteralPath $ZipPath) { Remove-Item -LiteralPath $ZipPath -Force }
+    $archive = [IO.Compression.ZipFile]::Open($ZipPath, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($e in $Entries) {
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $e.Path, $e.Name, [IO.Compression.CompressionLevel]::Optimal)
+        }
+    } finally {
+        $archive.Dispose()
+    }
+    $leaf = Split-Path -Leaf $ZipPath
+    $hash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToUpperInvariant()
+    [IO.File]::WriteAllText("$ZipPath.sha256", "$hash  $leaf`n", [Text.UTF8Encoding]::new($false))
+    "Release archive: $ZipPath ($hash)"
+}
 
 # The launcher's key (see -Approved).
 function Get-LauncherKey {
@@ -132,15 +169,30 @@ Your saves stay in the data\ folder here.
 # The same in Portuguese, UTF-8 with a byte-order mark so Notepad shows its accents.
 $leia = [IO.File]::ReadAllText((Join-Path $repo 'launcher\LEIA-ME.txt'), [Text.Encoding]::UTF8)
 [IO.File]::WriteAllText((Join-Path $Out 'LEIA-ME.txt'), $leia, [Text.UTF8Encoding]::new($true))
+if ($OptiScaler) {
+    if (-not (Test-Path -LiteralPath $opti)) { throw "no ${opti}: OptiScaler is in third_party\optiscaler of the repository" }
+    foreach ($e in @(Get-Entries $opti '')) {
+        $dest = Join-Path $bin $e.Name.Replace('/', '\')
+        if ($e.Name -like 'OptiScaler*.ini' -and (Test-Path -LiteralPath $dest)) { continue }
+        New-Item -ItemType Directory -Force (Split-Path -Parent $dest) | Out-Null
+        Copy-Item -LiteralPath $e.Path -Destination $dest -Force
+    }
+    "OptiScaler: in $bin (an OptiScaler*.ini already there is kept)"
+}
 if ($Zip) {
     $ver = (Get-Content -LiteralPath (Join-Path $repo 'VERSION') -Raw).Trim()
     $parent = Split-Path -Parent (Resolve-Path -LiteralPath $Out)
-    $zipName = "ViceForge-$ver.zip"
-    $zipPath = Join-Path $parent $zipName
-    if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
-    Compress-Archive -Path (Join-Path $Out '*') -DestinationPath $zipPath -CompressionLevel Optimal
-    $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToUpperInvariant()
-    [IO.File]::WriteAllText("$zipPath.sha256", "$hash  $zipName`n", [Text.UTF8Encoding]::new($false))
-    "Release archive: $zipPath ($hash)"
+    # OptiScaler's files never go into the update, even where -Out has them (-OptiScaler).
+    $optiEntries = @()
+    if (Test-Path -LiteralPath $opti) { $optiEntries = @(Get-Entries $opti 'bin/') }
+    $optiNames = @{}
+    foreach ($e in $optiEntries) { $optiNames[$e.Name.ToLowerInvariant()] = $true }
+    $own = @(Get-Entries $Out '' | Where-Object { -not $optiNames.ContainsKey($_.Name.ToLowerInvariant()) -and $_.Name -notlike 'bin/OptiScaler/*' })
+    New-ReleaseZip (Join-Path $parent "ViceForge-$ver.zip") $own
+    if ($optiEntries.Count -gt 0) {
+        New-ReleaseZip (Join-Path $parent "ViceForge-$ver-completo.zip") ($own + $optiEntries)
+    } else {
+        Write-Warning "no ${opti}: ViceForge-$ver-completo.zip (the first install, with OptiScaler) was not made"
+    }
 }
 "Ready: $Out (ViceForge Launcher.exe there offers the DLLs at its first open)"
