@@ -1,6 +1,6 @@
 # ViceForge — histórico de versões
 
-Base atual (4.1.5): Clancy 1.9.8 (GPL-3.0-or-later; origem em NOTICE) com as mudanças do ViceForge por cima (rebase), Pacote 1 do PengVIn v0.3.0 (GPL-3.0-or-later) e otimizações de VRAM de curto e médio prazo para GPUs de 8 GB, compilado do código-fonte com `-C target-cpu=znver3` (ramo `main` em `luizIK/ViceForge`), MVFG v2+v4+v5+v6+v7 nativo em `crates/clancy-gpu/src/mvfg.hlsl` e launcher próprio ViceForge com envio de issues/logs e auto-updater via GitHub Releases, e OptiScaler v10 + FixFel + MFG Unlocker no zip completo da release (`third_party/optiscaler/`); opcional: OptiScaler v10 + FixFel + MFG Unlocker no lugar do frame gen do ViceForge (`optiscaler-ligar.cmd`) e no VODKA (`optiscaler-vodka-ligar.cmd`). Instalar: `atualizar-para-4.0.cmd`; recompilar: `tools\compilar-clancy.cmd`; voltar: `voltar-para-3.5.3.cmd`. Versões 3.0–3.5.3 usavam base Clancy 1.9.1; 1.0–2.7, Clancy 1.7.8.
+Base atual (4.1.6): Clancy 1.9.8 (GPL-3.0-or-later; origem em NOTICE) com as mudanças do ViceForge por cima (rebase), Pacote 1 do PengVIn v0.3.0 (GPL-3.0-or-later) e otimizações de VRAM de curto e médio prazo para GPUs de 8 GB, compilado do código-fonte com `-C target-cpu=znver3` (ramo `main` em `luizIK/ViceForge`), MVFG v2+v4+v5+v6+v7 nativo em `crates/clancy-gpu/src/mvfg.hlsl` e launcher próprio ViceForge com envio de issues/logs e auto-updater via GitHub Releases, e OptiScaler v10 + FixFel + MFG Unlocker no zip completo da release (`third_party/optiscaler/`); opcional: OptiScaler v10 + FixFel + MFG Unlocker no lugar do frame gen do ViceForge (`optiscaler-ligar.cmd`) e no VODKA (`optiscaler-vodka-ligar.cmd`). Instalar: `atualizar-para-4.0.cmd`; recompilar: `tools\compilar-clancy.cmd`; voltar: `voltar-para-3.5.3.cmd`. Versões 3.0–3.5.3 usavam base Clancy 1.9.1; 1.0–2.7, Clancy 1.7.8.
 
 SHA-256 dos binários:
 
@@ -32,6 +32,13 @@ SHA-256 dos binários:
 | clancy-mvfg-v3.exe | patches/mvfg-v3.hlsl | f3a65d17d8b011d7b4f396d5284196498fdd64e1a8e5241469fcce8383ab7f33 |
 | clancy-mvfg-v4.exe | patches/mvfg-v4.hlsl | ade2dbbc6160e5dd90f11182a0dc2d1fc13494748e08d3db1778e952c5a94cb5 |
 | clancy-mvfg-v5.exe | patches/mvfg-v5.hlsl | a3d4ff749c7a868b6ac6514e9f35ebd07fe683eeff0d1342fd7efffee6be4838 |
+
+## 4.1.6 — 19/12/2026
+**Texturas voltam a carregar rápido mantendo o fps da 4.1.5** (cache de shaders intacto em `manifest 290cb6fb8c87a80d.12`):
+- **O problema da 4.1.5**: com a folga de 320 MB, o pool ficou parado em 2000 MB mesmo com 300–700 MB livres na placa, e as recusas do jogo passaram a contar como falta de memória. A pressão de streaming afinou as texturas distantes até o nível 4 em 57% de uma sessão de 37 min (4% numa sessão da 4.1.4): texturas demorando a carregar.
+- **Folga padrão 320 → 128 MB (`crates/clancy-gpu/src/pager.rs`)**: pelo log da 4.1.5, o fps se mantém a partir de ~300 MB livres abaixo do orçamento do Windows (21,8–24,6 fps) e cai abaixo disso (17,9–19,7). Com 128 MB o pool sobe enquanto a placa estiver ~370 MB abaixo do orçamento e devolve a subida perto de ~310 MB.
+- **Histerese de um passo (32 MB)** entre a linha de subida e a de devolução, para o pool não subir e descer alternadamente.
+- O resto da 4.1.5 continua: devolução mesmo com recusas, descida acima do orçamento do Windows e saída da fome só 256 MB abaixo dele. `CLANCY_STREAM_RISE_MARGIN_MB` continua valendo (`0` = 4.1.4, `320` = 4.1.5).
 
 ## 4.1.5 — 19/12/2026
 **Folga de VRAM para o pool de streaming elástico em placas de 8 GB** (fim das quedas para 10–12 fps quando a placa encosta no orçamento do Windows; cache de shaders intacto em `manifest 290cb6fb8c87a80d.12`):

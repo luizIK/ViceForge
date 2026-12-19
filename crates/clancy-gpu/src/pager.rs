@@ -2236,7 +2236,13 @@ const ELASTIC_STARVE_RECOVER_FRAMES: u64 = 30;
 /// So the pool rises past its base only with this much more room, gives the rise back as soon
 /// as it is gone even while the title is refused, and while the card is past the system's
 /// budget it follows the title's frees down toward its floor ([`elastic_next_with_starve`]).
-const ELASTIC_RISE_MARGIN: u64 = 320 << 20;
+///
+/// 4.1.6: 128 MB, from 320. With 320 the pool sat at its base with 300-700 MB free on the card
+/// and its refusals counted as a shortage, so far streamed textures were thinned to level 4 for
+/// 57% of a 37 minute run (4% in a 4.1.4 run): textures slow to come in. The frame rate held
+/// from about 300 MB of room under the budget (21.8-24.6 fps there, 17.9-19.7 under it); 128
+/// MB here keeps the card about 340-370 MB under it while the pool is risen.
+const ELASTIC_RISE_MARGIN: u64 = 128 << 20;
 /// With [`rise_margin`] on: how far under the system's budget the card must be before the
 /// starvation escape lifts the pool back toward its base, so the escape and the ratchet past
 /// the budget do not take turns at the budget's line.
@@ -2380,7 +2386,8 @@ fn elastic_next_with_starve(
     if refused > 0 && elastic_grows(budget, most, card, room, rise_target) {
         return (budget + ELASTIC_STEP).min(most);
     }
-    let room_gone = margin > 0 && card > rise_target;
+    // A step of hysteresis past the rise's line, so the pool does not rise and fall by turns.
+    let room_gone = margin > 0 && card > rise_target.saturating_add(ELASTIC_STEP);
     if budget > base && ((refused == 0 && (calm >= ELASTIC_CALM || card > target)) || room_gone) {
         let lower = base.max(used_ceil);
         return budget.saturating_sub(ELASTIC_STEP).max(lower).min(budget);
@@ -3254,8 +3261,8 @@ mod tests {
             elastic_next_with_starve(budget, floor, base, most, used, refused, calm, 0, 0, card, 0, target, card_budget, margin)
         };
 
-        // Refused at the base with the card 200 MB under its target: 4.1.4 rose, 4.1.5 does not.
-        let card = target - 200 * MB;
+        // Refused at the base with the card 100 MB under its target: 4.1.4 rose, 4.1.5 does not.
+        let card = target - 100 * MB;
         assert_eq!(next(base, base, 5_000, 0, card, 0), base + ELASTIC_STEP);
         assert_eq!(next(base, base, 5_000, 0, card, margin), base);
         // With the margin's room and a step more under the target, it rises as before.
@@ -3270,6 +3277,9 @@ mod tests {
         // Never under the pool's use, nor under the base.
         assert_eq!(next(raised, 2290 * MB, 5_000, 0, near, margin), raised);
         assert_eq!(next(base + 16 * MB, 1500 * MB, 5_000, 0, near, margin), base);
+        // Between the rise's line and a step past it: it holds (hysteresis).
+        let between = target - margin + ELASTIC_STEP / 2;
+        assert_eq!(next(raised, 2100 * MB, 5_000, 0, between, margin), raised);
         // With room, refused and not calm: it stays as before.
         assert_eq!(next(raised, 2100 * MB, 5_000, 0, roomy, margin), raised + ELASTIC_STEP);
         assert_eq!(next(raised, 2100 * MB, 0, 10, roomy, margin), raised);
