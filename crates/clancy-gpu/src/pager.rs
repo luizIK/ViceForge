@@ -2225,6 +2225,50 @@ const ELASTIC_STARVE_REFUSALS: u64 = 256;
 const ELASTIC_STARVE_RECOVER_REFUSALS: u64 = 1_000;
 const ELASTIC_STARVE_RECOVER_FRAMES: u64 = 30;
 
+/// ViceForge 4.1.5: the room the elastic budget leaves under the card's target on a card whose
+/// budget is 6 to 9 GiB (an 8 GB card), [`rise_margin`]. Over 22 runs of an RX 6600 (19/12),
+/// the frame rate followed the room under the system's budget: 22-24 fps with 450 MB or more,
+/// 17 with 0-150 MB, 14-15 past it, the GPU's time a draw two to five times longer, the PC's
+/// memory shared with the card growing (the system moving the layer's memory out of the card).
+/// The rise over the base (to 2400 MB since 4.1.3) took that room while the card was a step
+/// under its target (the budget less ~213 MB), and one jump of ray tracing's structures (250 to
+/// 600-940 MB) then put the card past the budget for minutes: 10-12 fps until the run ended.
+/// So the pool rises past its base only with this much more room, gives the rise back as soon
+/// as it is gone even while the title is refused, and while the card is past the system's
+/// budget it follows the title's frees down toward its floor ([`elastic_next_with_starve`]).
+const ELASTIC_RISE_MARGIN: u64 = 320 << 20;
+/// With [`rise_margin`] on: how far under the system's budget the card must be before the
+/// starvation escape lifts the pool back toward its base, so the escape and the ratchet past
+/// the budget do not take turns at the budget's line.
+const ELASTIC_ESCAPE_ROOM: u64 = 256 << 20;
+
+/// The room the elastic budget leaves under the card's target ([`ELASTIC_RISE_MARGIN`]) on a
+/// card whose budget (`card_budget`, the system's) is 6 to 9 GiB, `asked` MB in its place
+/// (`CLANCY_STREAM_RISE_MARGIN_MB`, at most 2048; 0: none, as ViceForge 4.1.4); none on
+/// another card or where the budget is not known.
+fn rise_margin_for(card_budget: u64, asked: Option<u64>) -> u64 {
+    if !((6u64 << 30)..(9u64 << 30)).contains(&card_budget) {
+        return 0;
+    }
+    asked.map_or(ELASTIC_RISE_MARGIN, |mb| mb.min(2048) << 20)
+}
+
+/// [`rise_margin_for`] with `CLANCY_STREAM_RISE_MARGIN_MB` read once.
+fn rise_margin(card_budget: u64) -> u64 {
+    static ASKED: OnceLock<Option<u64>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let asked = std::env::var("CLANCY_STREAM_RISE_MARGIN_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        tracing::info!(
+            asked_mb = asked,
+            default_mb = ELASTIC_RISE_MARGIN >> 20,
+            "streamed memory: room the elastic pool leaves under the card's target on a card whose budget is 6 to 9 \
+             GiB before it rises past its base (CLANCY_STREAM_RISE_MARGIN_MB; 0: as ViceForge 4.1.4)"
+        );
+        asked
+    });
+    rise_margin_for(card_budget, asked)
+}
+
 /// Whether the elastic budget can rise a step: under `most`, with the card's
 /// use a step under its target.
 fn elastic_grows(budget: u64, most: u64, card: u64, room: u64, target: u64) -> bool {
@@ -2240,11 +2284,20 @@ fn elastic_roof(budget: u64, most: u64, used: u64, card: u64, room: u64, target:
 /// For the streaming pressure (`crate::cardmem`): whether the budget rises at
 /// a refusal, which is then no shortage, and [`elastic_roof`]. `None`: the
 /// budget is not elastic.
-pub(crate) fn elastic_room(used: u64, budget: u64, card: u64, room: u64, target: u64) -> Option<(bool, u64)> {
+pub(crate) fn elastic_room(
+    used: u64,
+    budget: u64,
+    card: u64,
+    room: u64,
+    target: u64,
+    card_budget: u64,
+) -> Option<(bool, u64)> {
     if ELASTIC_BASE.load(Relaxed) == 0 {
         return None;
     }
     let most = ELASTIC_MOST.load(Relaxed);
+    // Against the room the pool may rise into ([`rise_margin`]), as [`elastic_step`] moves it.
+    let target = target.saturating_sub(rise_margin(card_budget));
     Some((elastic_grows(budget, most, card, room, target), elastic_roof(budget, most, used, card, room, target)))
 }
 
@@ -2266,6 +2319,13 @@ pub(crate) fn elastic_room(used: u64, budget: u64, card: u64, room: u64, target:
 /// - **Upward above base (`budget >= base`)**: existing behavior (rises on
 ///   refusal while `elastic_grows`, drops back toward `base` when calm or over
 ///   target).
+///
+/// ViceForge 4.1.5, with `margin` ([`rise_margin`], 0 on other cards: all as
+/// 4.1.4): the rise over `base` needs `margin` more room under `target`, and
+/// goes back toward `base` once that room is gone, refused or not; past the
+/// system's budget (`card_budget`) the downward ratchet runs even while the
+/// title is refused; and the starvation escape needs the card
+/// [`ELASTIC_ESCAPE_ROOM`] under that budget.
 #[allow(clippy::too_many_arguments)]
 fn elastic_next_with_starve(
     budget: u64,
@@ -2281,12 +2341,18 @@ fn elastic_next_with_starve(
     room: u64,
     target: u64,
     card_budget: u64,
+    margin: u64,
 ) -> u64 {
     let used_ceil = used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP;
+    let rise_target = target.saturating_sub(margin);
+    // Past the system's budget the system moves the layer's memory to the PC's and the GPU's
+    // time a frame doubles: the pool then follows the title's frees down even while it is
+    // refused (never under its use, so no refusal storm).
+    let past_budget = margin > 0 && card_budget != 0 && card > card_budget;
     // Downward ratchet when the card is over its WDDM target: lock in any
     // pool headroom the title freed down to `floor`, never under `used_ceil`,
     // and never while the title is actively starving under heavy refusals.
-    if card > target && budget > floor && refused < ELASTIC_STARVE_REFUSALS {
+    if card > target && budget > floor && (refused < ELASTIC_STARVE_REFUSALS || past_budget) {
         let lower = floor.max(used_ceil);
         if budget > lower {
             return budget.saturating_sub(ELASTIC_STEP).max(lower);
@@ -2301,24 +2367,33 @@ fn elastic_next_with_starve(
         if has_headroom && headroom >= ELASTIC_RECOVER_FRAMES {
             return (budget + ELASTIC_STEP).min(base);
         }
-        let under_dxgi_budget = card_budget == 0 || card < card_budget;
         if refused > ELASTIC_STARVE_RECOVER_REFUSALS
             && starve_frames >= ELASTIC_STARVE_RECOVER_FRAMES
-            && under_dxgi_budget
+            && escape_under_budget(card, card_budget, margin)
         {
             return (budget + ELASTIC_STEP).min(base);
         }
         return budget;
     }
-    // At or above `base`: Clancy 1.9.8's elastic rise and calm decay.
-    if refused > 0 && elastic_grows(budget, most, card, room, target) {
+    // At or above `base`: Clancy 1.9.8's elastic rise and calm decay, the rise
+    // against the room left under the target ([`rise_margin`]).
+    if refused > 0 && elastic_grows(budget, most, card, room, rise_target) {
         return (budget + ELASTIC_STEP).min(most);
     }
-    if budget > base && refused == 0 && (calm >= ELASTIC_CALM || card > target) {
+    let room_gone = margin > 0 && card > rise_target;
+    if budget > base && ((refused == 0 && (calm >= ELASTIC_CALM || card > target)) || room_gone) {
         let lower = base.max(used_ceil);
         return budget.saturating_sub(ELASTIC_STEP).max(lower).min(budget);
     }
     budget
+}
+
+/// Whether the card is far enough under the system's budget for the starvation
+/// escape: under it (4.1.4), and with [`rise_margin`] on [`ELASTIC_ESCAPE_ROOM`]
+/// under it; any card where the budget is not known.
+fn escape_under_budget(card: u64, card_budget: u64, margin: u64) -> bool {
+    let room = if margin > 0 { ELASTIC_ESCAPE_ROOM } else { 0 };
+    card_budget == 0 || card.saturating_add(room) < card_budget
 }
 
 #[cfg(test)]
@@ -2336,7 +2411,7 @@ fn elastic_next_with_floor(
     room: u64,
     target: u64,
 ) -> u64 {
-    elastic_next_with_starve(budget, floor, base, most, used, refused, calm, headroom, 0, card, room, target, 0)
+    elastic_next_with_starve(budget, floor, base, most, used, refused, calm, headroom, 0, card, room, target, 0, 0)
 }
 
 #[cfg(test)]
@@ -2393,8 +2468,11 @@ fn elastic_step(total: u64, card: u64, room: u64, target: u64, card_budget: u64)
         ELASTIC_HEADROOM_FRAMES.store(0, Relaxed);
         0
     };
-    let under_dxgi_budget = card_budget == 0 || card < card_budget;
-    let starve_frames = if now < base && refused > ELASTIC_STARVE_RECOVER_REFUSALS && under_dxgi_budget {
+    let margin = rise_margin(card_budget);
+    let starve_frames = if now < base
+        && refused > ELASTIC_STARVE_RECOVER_REFUSALS
+        && escape_under_budget(card, card_budget, margin)
+    {
         ELASTIC_STARVE_FRAMES.fetch_add(1, Relaxed) + 1
     } else {
         ELASTIC_STARVE_FRAMES.store(0, Relaxed);
@@ -2425,6 +2503,7 @@ fn elastic_step(total: u64, card: u64, room: u64, target: u64, card_budget: u64)
         room,
         target,
         card_budget,
+        margin,
     );
     if next == now {
         return None;
@@ -3113,6 +3192,7 @@ mod tests {
                 0,
                 target,
                 dxgi_budget,
+                0,
             ),
             floor + ELASTIC_STEP
         );
@@ -3132,6 +3212,7 @@ mod tests {
                 0,
                 target,
                 dxgi_budget,
+                0,
             ),
             floor
         );
@@ -3151,9 +3232,97 @@ mod tests {
                 0,
                 target,
                 dxgi_budget,
+                0,
             ),
             floor
         );
+    }
+
+    /// ViceForge 4.1.5: on an 8 GB card the elastic pool leaves room under the
+    /// card's target before it rises past its base, gives the rise back once
+    /// that room is gone even while refused, follows the title's frees down
+    /// past the system's budget, and escapes a starved floor only well under it.
+    #[test]
+    fn the_rise_keeps_room_under_the_target_on_an_8_gb_card() {
+        const MB: u64 = 1 << 20;
+        let (floor, base, most) = (1856 * MB, 2000 * MB, 2400 * MB);
+        // An RX 6600 of 19/12: a budget of 6704 MB, the target 213 MB under it.
+        let (card_budget, target) = (6704 * MB, 6491 * MB);
+        let margin = rise_margin_for(card_budget, None);
+        assert_eq!(margin, ELASTIC_RISE_MARGIN);
+        let next = |budget, used, refused, calm, card, margin| {
+            elastic_next_with_starve(budget, floor, base, most, used, refused, calm, 0, 0, card, 0, target, card_budget, margin)
+        };
+
+        // Refused at the base with the card 200 MB under its target: 4.1.4 rose, 4.1.5 does not.
+        let card = target - 200 * MB;
+        assert_eq!(next(base, base, 5_000, 0, card, 0), base + ELASTIC_STEP);
+        assert_eq!(next(base, base, 5_000, 0, card, margin), base);
+        // With the margin's room and a step more under the target, it rises as before.
+        let roomy = target - margin - ELASTIC_STEP;
+        assert_eq!(next(base, base, 5_000, 0, roomy, margin), base + ELASTIC_STEP);
+
+        // Risen to 2304 MB, used 2100 MB, refused, the card 16 MB under its target: once the
+        // room is gone it steps back toward the base (4.1.4 held it while refused).
+        let (raised, near) = (2304 * MB, target - 16 * MB);
+        assert_eq!(next(raised, 2100 * MB, 5_000, 0, near, 0), raised);
+        assert_eq!(next(raised, 2100 * MB, 5_000, 0, near, margin), raised - ELASTIC_STEP);
+        // Never under the pool's use, nor under the base.
+        assert_eq!(next(raised, 2290 * MB, 5_000, 0, near, margin), raised);
+        assert_eq!(next(base + 16 * MB, 1500 * MB, 5_000, 0, near, margin), base);
+        // With room, refused and not calm: it stays as before.
+        assert_eq!(next(raised, 2100 * MB, 5_000, 0, roomy, margin), raised + ELASTIC_STEP);
+        assert_eq!(next(raised, 2100 * MB, 0, 10, roomy, margin), raised);
+
+        // Past the system's budget and refused: 4.1.4 held the pool, 4.1.5 follows the frees
+        // down toward the floor, never under the use.
+        let past = card_budget + 100 * MB;
+        assert_eq!(next(base, 1900 * MB, 5_000, 0, past, 0), base);
+        assert_eq!(next(base, 1900 * MB, 5_000, 0, past, margin), base - ELASTIC_STEP);
+        assert_eq!(next(1920 * MB, 1900 * MB, 5_000, 0, past, margin), 1920 * MB);
+        assert_eq!(next(floor + 16 * MB, 1500 * MB, 5_000, 0, past, margin), floor);
+        // Between the target and the budget, refused: the starvation guard holds as before.
+        assert_eq!(next(base, 1900 * MB, 5_000, 0, target + 100 * MB, margin), base);
+
+        // The starvation escape: 4.1.4 under the budget at all, 4.1.5 256 MB under it.
+        let escape = |card, margin| {
+            elastic_next_with_starve(
+                floor,
+                floor,
+                base,
+                most,
+                1855 * MB,
+                ELASTIC_STARVE_RECOVER_REFUSALS + 1,
+                0,
+                0,
+                ELASTIC_STARVE_RECOVER_FRAMES,
+                card,
+                0,
+                target,
+                card_budget,
+                margin,
+            )
+        };
+        let close = card_budget - 100 * MB;
+        assert_eq!(escape(close, 0), floor + ELASTIC_STEP);
+        assert_eq!(escape(close, margin), floor);
+        assert_eq!(escape(card_budget - ELASTIC_ESCAPE_ROOM - MB, margin), floor + ELASTIC_STEP);
+        assert!(escape_under_budget(close, card_budget, 0));
+        assert!(!escape_under_budget(close, card_budget, margin));
+        assert!(escape_under_budget(close, 0, margin));
+    }
+
+    #[test]
+    fn the_rise_margin_is_for_8_gb_cards_alone_and_asked_in_its_place() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(rise_margin_for(6704 * MB, None), ELASTIC_RISE_MARGIN);
+        assert_eq!(rise_margin_for(6704 * MB, Some(0)), 0);
+        assert_eq!(rise_margin_for(6704 * MB, Some(512)), 512 * MB);
+        assert_eq!(rise_margin_for(6704 * MB, Some(99_999)), 2048 * MB);
+        // A 6 GB card (5226 MB), a 12 GB one and no budget known: none.
+        assert_eq!(rise_margin_for(5226 * MB, None), 0);
+        assert_eq!(rise_margin_for(10_900 * MB, None), 0);
+        assert_eq!(rise_margin_for(0, Some(512)), 0);
     }
 
     #[test]

@@ -787,7 +787,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     // down; and a refusal the budget rises for is no shortage, as long as the
     // budget does rise.
     let (grows, roof) = f
-        .and_then(|f| crate::pager::elastic_room(used, budget, f.used, texture_heap_room(), f.target()))
+        .and_then(|f| crate::pager::elastic_room(used, budget, f.used, texture_heap_room(), f.target(), f.budget))
         .unwrap_or((false, budget));
     let short = shortage(refused, for_budget, grows, rise.step(budget));
     let pool_milli = if roof == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(roof)) as u64 };
