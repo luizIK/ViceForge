@@ -294,6 +294,21 @@ pub(crate) fn upscaler() -> u32 {
     })
 }
 
+/// Active upscaler render scale (`render / output` in `(0.0, 1.0)`) when DLSS,
+/// FSR, or DittoSR is active, or `None` when native (`>= 1.0`) or using the
+/// title's own TAA2 path. Used by [`crate::sampler`] for negative Mip LOD bias.
+pub(crate) fn active_render_scale() -> Option<f32> {
+    let taken = match TAKEN.load(Relaxed) {
+        NOT_TAKEN => asked_for(),
+        taken => taken,
+    };
+    if upscaler_of(taken) == OWN {
+        return None;
+    }
+    let scale = f32::from_bits(taken as u32);
+    (scale.is_finite() && scale > 0.0 && scale < 1.0).then_some(scale)
+}
+
 /// The upscaler that answers, for the performance panel: its name and, for
 /// FSR and DittoSR, the version running; `None` for the title's own.
 pub(crate) fn panel_name() -> Option<String> {

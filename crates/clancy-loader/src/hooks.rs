@@ -371,7 +371,7 @@ mod tests {
             "Windows' default GPU timeout",
             "textures one level lower",
             "update the graphics driver",
-            "send the report",
+            "make a logs zip",
         ] {
             assert!(hint.contains(words), "the launcher's hint_load_crash no longer says {words:?}");
         }

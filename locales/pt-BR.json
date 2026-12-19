@@ -301,6 +301,8 @@
         "setting.deepsurface_quality.label": "Qualidade superfície profunda",
         "setting.depth_of_field.about": "O desfoque do que está fora de foco, também ao mirar e nas cenas. Desligado deixa tudo nítido. Apenas versão 1.0.2.1 do jogo.",
         "setting.depth_of_field.label": "Profundidade de campo",
+        "setting.heat_haze.about": "Efeito de ondulação térmica sobre asfalto quente e escapamentos. Desligado pula o passo de HeatHaze. Apenas versão 1.0.2.1 do jogo.",
+        "setting.heat_haze.label": "Distorção de calor",
         "setting.desired_fps.about": "Uma taxa de quadros que o jogo mantém junto ao limite; não foi encontrado nenhum código que leia esse valor.",
         "setting.desired_fps.label": "Taxa de quadros desejada",
         "setting.directional_screen_space_shadow_quality.about": "Qualidade das sombras do sol em espaço de tela.",

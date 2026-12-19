@@ -53,12 +53,17 @@ macro_rules! eprint {
     };
 }
 
+pub mod at_pool;
 mod console_insn;
+pub mod constant_heap;
 mod crash;
 mod crashdump;
 mod detour;
 mod entity_test;
+pub mod glass_scene;
+pub mod hdr_calibration;
 mod hooks;
+pub mod phone_exposure;
 pub mod prepare;
 pub mod ps5_rumble;
 mod after;
@@ -74,6 +79,7 @@ mod tls;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
 pub mod vehicle_notch;
+pub mod watchdog;
 mod windows;
 pub mod zeroloops;
 

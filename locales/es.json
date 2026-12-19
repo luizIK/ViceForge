@@ -303,6 +303,8 @@
         "setting.deepsurface_quality.label": "Calidad de superficies profundas",
         "setting.depth_of_field.about": "El desenfoque de lo que está fuera de foco, también al apuntar y en las escenas. Desactivado lo deja todo nítido. Solo versión 1.0.2.1 del juego.",
         "setting.depth_of_field.label": "Profundidad de campo",
+        "setting.heat_haze.about": "Efecto de ondulación térmica sobre superficies calientes y escapes. Desactivado omite la pasada de HeatHaze. Solo compilación 1.0.2.1 del juego.",
+        "setting.heat_haze.label": "Distorsión por calor",
         "setting.desired_fps.about": "Una tasa de fotogramas que el juego guarda junto al límite; no se encontró quién la lee.",
         "setting.desired_fps.label": "Tasa de fotogramas deseada",
         "setting.directional_screen_space_shadow_quality.about": "Calidad de las sombras del sol en espacio de pantalla.",

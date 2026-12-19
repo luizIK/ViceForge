@@ -1,11 +1,13 @@
 # ViceForge — histórico de versões
 
-Base atual (4.0.9): Clancy 1.9.8 (GPL-3.0-or-later; origem em NOTICE) com as mudanças do ViceForge por cima (rebase), compilado do código-fonte com `-C target-cpu=znver3` (ramo `main` em `luizIK/ViceForge`), MVFG v2+v4+v5+v6+v7 nativo em `crates/clancy-gpu/src/mvfg.hlsl` e launcher próprio ViceForge com envio de issues/logs e auto-updater via GitHub Releases, e OptiScaler v10 + FixFel + MFG Unlocker no zip completo da release (`third_party/optiscaler/`); opcional: OptiScaler v10 + FixFel + MFG Unlocker no lugar do frame gen do ViceForge (`optiscaler-ligar.cmd`) e no VODKA (`optiscaler-vodka-ligar.cmd`). Instalar: `atualizar-para-4.0.cmd`; recompilar: `tools\compilar-clancy.cmd`; voltar: `voltar-para-3.5.3.cmd`. Versões 3.0–3.5.3 usavam base Clancy 1.9.1; 1.0–2.7, Clancy 1.7.8.
+Base atual (4.1.0): Clancy 1.9.8 (GPL-3.0-or-later; origem em NOTICE) com as mudanças do ViceForge por cima (rebase) e o Pacote 1 portado do PengVIn v0.3.0 (GPL-3.0-or-later), compilado do código-fonte com `-C target-cpu=znver3` (ramo `main` em `luizIK/ViceForge`), MVFG v2+v4+v5+v6+v7 nativo em `crates/clancy-gpu/src/mvfg.hlsl` e launcher próprio ViceForge com envio de issues/logs e auto-updater via GitHub Releases, e OptiScaler v10 + FixFel + MFG Unlocker no zip completo da release (`third_party/optiscaler/`); opcional: OptiScaler v10 + FixFel + MFG Unlocker no lugar do frame gen do ViceForge (`optiscaler-ligar.cmd`) e no VODKA (`optiscaler-vodka-ligar.cmd`). Instalar: `atualizar-para-4.0.cmd`; recompilar: `tools\compilar-clancy.cmd`; voltar: `voltar-para-3.5.3.cmd`. Versões 3.0–3.5.3 usavam base Clancy 1.9.1; 1.0–2.7, Clancy 1.7.8.
 
 SHA-256 dos binários:
 
 | Arquivo | Base / Patch | SHA-256 |
 |---|---|---|
+| bin/clancy.exe (4.1.0) | Clancy 1.9.8 + ViceForge 4.1.0 (PengVIn Pacote 1: FSR 4 Lite INT8, Mip LOD bias, pulo real de DoF + Heat Haze, 4 hot-jobs AVX2, atMemoryPool 4×, watchdog load-time, correções vidro/celular/HDR; `constant_heap` opt-in p/ preservar `CLANCY_FED_MAPPED`; `znver3`) | 44ac3f52659f509ecf6a70b6b6daecbf73acbabc53501cf76b154610ceb2228a |
+| ViceForge Launcher.exe (4.1.0) | ViceForge Launcher 4.1.0 (opção **FSR 4 Lite (INT8)** em Versão do FSR + saves sempre na pasta `data` da instalação; `znver3`) | 0b52ac731c88938afe665ece51c78b908c4321475ee928d4222d82d5d317f424 |
 | ViceForge Launcher.exe (4.0.7) | ViceForge Launcher 4.0.7 (issue preenchida + zip local e auto-updater via `luizIK/ViceForge` Releases com SHA-256) | 9f17eae87b322f4b94aeaf460e8538d7b7aaf4bbbe7a2a888fdfc7757de94ce0 |
 | bin/clancy.exe (4.0.6) | Clancy 1.9.8 + ViceForge 4.0.6 (teto VRAM 2000–2150 MB sem ciclo de texturas, RT BLAS/texheap adaptativos sob pressão, sem F8/mvfgdump) | 02fd1ffe405f8a3b2aa35c3fe32fddefa45c8a39c3dff1d8fe138eed4081d2aa |
 | ViceForge Launcher.exe (4.0.6) | ViceForge Launcher 4.0.6 (identidade própria, sem Discord/PIX/Ko-fi/apoiadores/auto-updater, ícone `.ico` ViceForge) | c36dc9c2e430d91aac804cbc992f144ab632153e44cd2242f060d1d54f3c441c |
@@ -22,6 +24,26 @@ SHA-256 dos binários:
 | clancy-mvfg-v3.exe | patches/mvfg-v3.hlsl | f3a65d17d8b011d7b4f396d5284196498fdd64e1a8e5241469fcce8383ab7f33 |
 | clancy-mvfg-v4.exe | patches/mvfg-v4.hlsl | ade2dbbc6160e5dd90f11182a0dc2d1fc13494748e08d3db1778e952c5a94cb5 |
 | clancy-mvfg-v5.exe | patches/mvfg-v5.hlsl | a3d4ff749c7a868b6ac6514e9f35ebd07fe683eeff0d1342fd7efffee6be4838 |
+
+## 4.1.0 — 18/12/2026
+**PengVIn v0.3.0 — Pacote 1 (Quick Wins de GPU, CPU, nitidez, estabilidade longa e polimento visual)** portado para Windows D3D12 preservando 100% o cache de shaders (`manifest 290cb6fb8c87a80d.12`; backup prévio `v4.0.7` / `viceforge-4.0.7` criado via `tools\backup-git.ps1`):
+- **Seletor de modelo FSR 4 Lite INT8 (`crates/clancy-gpu/src/fsr4_models.rs`, `ffx.rs`, `fsr.rs`, `apps/clancy-launcher`)**:
+  - Localiza via RTTI MSVC x64 os 4 provedores embutidos na `amd_fidelityfx_upscaler_dx12.dll` (`FP8`, `INT8`, `INT8 RDNA 2`, `Lite INT8`) e permite selecionar o modelo via `CLANCY_FSR4_MODEL=auto|fp8|int8|int8_rdna2|lite`.
+  - Adicionada a opção **FSR 4 Lite (INT8)** diretamente em **Gráficos > Versão do FSR** no ViceForge Launcher (muito mais leve na RX 6600 DP4a que o FSR 4 INT8 completo e bem mais limpo que o FSR 3.1).
+- **Mip LOD Bias negativo automático para upscaling (`crates/clancy-gpu/src/sampler.rs`, `dlss.rs`)**:
+  - Soma `log2(render / output)` automaticamente aos samplers anisotrópicos com mipmap linear quando o upscaler (FSR / DLSS / DittoSR) renderiza abaixo de 100%, melhorando a nitidez das texturas sem custo de FPS (`CLANCY_UPSCALE_LOD_BIAS=0` desativa).
+- **Pulo real do passo de Depth of Field + toggle de Heat Haze (`crates/clancy-hle/src/screenfx.rs`, `settings.rs`, `locales/*.json`)**:
+  - Stub ao vivo em `+0x574_5131` escreve `0` no modo DoF quando **Profundidade de campo** está desligada no menu F10 (pulando todo o pipeline de shaders de DoF em vez de apenas fechar a abertura para `f/1000`; `CLANCY_DOF_SKIP=0` volta ao comportamento anterior).
+  - Novo toggle **Distorção de calor (Heat Haze)** no menu F10 (nos 11 idiomas) com detour do predicado em `+0xAA_1290` (`CLANCY_HEAT_HAZE=0` força desligado).
+- **4 hot-jobs nativos em AVX2 + FMA + POPCNT (`apps/clancy/src/native_jobs.rs`)**:
+  - Substitui `index_lookup` (`+0x4_7DC0`), `sphere_select` (`+0x54C_03E0`), `recycle_buckets` (`+0x55A_E100`) e `release_dependencies` (`+0x4E5_3AD0`) com detecção em runtime de instruções SIMD (`CLANCY_NATIVE_JOBS=0` desativa).
+  - *Nota técnica*: o `lighting.rs` do PengVIn já é superado pela reordenação dinâmica completa de fases (`apps/clancy/src/phase_order.rs`, ligada por padrão no mesmo anel `0x9C3_BA30`), portanto não foi duplicado para evitar conflito.
+- **Estabilidade em sessões longas e correções visuais (`crates/clancy-loader/src/{at_pool,constant_heap,watchdog,glass_scene,phone_exposure,hdr_calibration}.rs`)**:
+  - `atMemoryPool` expandido em 4× (`20.000 → 80.000` entradas, `+0xCC_83EC`), evitando crashes em `+0x4F3FC13` após minutos em áreas movimentadas (`CLANCY_AT_POOL_GROW=0` desativa).
+  - Overflow sob demanda para o heap de constantes de shaders (`+0xF9F00` / `+0x1E8645F`) mantido **desligado por padrão** no D3D12 (opt-in via `CLANCY_CONSTANT_HEAP_OVERFLOW=1|<MiB>`), pois estender a reserva com páginas não mapeadas desativa o `heapfeed` zero-copy (`CLANCY_FED_MAPPED`) e causa readbacks pesados na GPU.
+  - `CLANCY_TITLE_WATCHDOG=0` agora aplica patch limpo em tempo de carga nos 4 pontos (loops de 30 s, heartbeat de 300 s e trap `+0x23cf683`, sem thread de polling; créditos `pengvin-linux-nvidia` Kowalski & Sqaarf).
+  - Correção do vidro preto submerso (`+0x20_5046`, `#2158`), suavização da auto-exposição ao abrir/fechar o celular (`+0x3C2_3680`/`+0x3C3_5F40`) e correção da corrida de inicialização da calibração HDR (`+0xCAB420`/`+0x2246720`/`+0x1E777E0`).
+- **Cache intacto & validação**: todas as 10 novas variáveis registradas em `RUNTIME_ONLY` (`pipeline/manifest.rs`), `shader-key` preservado (`manifest 290cb6fb8c87a80d.12`), **2.046 testes unitários aprovados (0 falhas)** e créditos GPL-3.0-or-later registrados em `NOTICE`.
 
 ## 4.0.9 — 18/12/2026
 Saves sempre na pasta `data` da própria instalação; trazer saves de outra pasta só pelo **Importar...**, que copia.

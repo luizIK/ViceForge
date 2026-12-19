@@ -35,6 +35,15 @@ impl Fields {
     /// `aniso_point_mip`: the host filters anisotropically with point mips
     /// ([`aniso_point_mip`]).
     fn host(&self, aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
+        let scale = if upscale_lod_bias_enabled() {
+            crate::dlss::active_render_scale()
+        } else {
+            None
+        };
+        self.host_with_scale(aniso_point_mip, scale)
+    }
+
+    fn host_with_scale(&self, aniso_point_mip: bool, upscale_scale: Option<f32>) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
         // The console's point sampling is anisotropic point on both axes:
         // at 1x that is one point tap. The host's anisotropic filter would
@@ -66,16 +75,36 @@ impl Fields {
         // Without a mip filter the console samples the level at the least
         // LOD only; else the most is never below the least.
         let max_lod = if self.mip == 0 { min_lod } else { lod(self.max_lod, min_lod).max(min_lod) };
+        let base_bias = if self.bias.is_nan() { 0.0 } else { self.bias };
+        // Upscaler negative Mip LOD bias (`log2(render / output)`, adapted from PengVIn):
+        // the title leaves world texture bias at 0 regardless of render scale, so sampling
+        // for output pixels sharpens textures under FSR/DLSS/DittoSR at zero FPS cost.
+        let total_bias = match upscale_scale {
+            Some(scale) if reduction == 0 && !point_1x && self.min >= 2 && self.mip >= 2 && scale > 0.0 && scale < 1.0 => {
+                let delta = scale.log2();
+                if UPSCALE_BIAS_SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                    tracing::info!(
+                        scale,
+                        delta,
+                        "samplers: applying negative Mip LOD bias for upscaler sharpness (CLANCY_UPSCALE_LOD_BIAS=0 disables)"
+                    );
+                }
+                // Avoid double-stacking negative bias on samplers the title already sharpened
+                // (e.g. foliage samplers with secondary bias -1.59).
+                if base_bias < 0.0 {
+                    base_bias.min(delta)
+                } else {
+                    base_bias + delta
+                }
+            }
+            _ => base_bias,
+        };
         D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
             AddressU: address(self.address[0]),
             AddressV: address(self.address[1]),
             AddressW: address(self.address[2]),
-            MipLODBias: if self.bias.is_nan() {
-                0.0
-            } else {
-                self.bias.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
-            },
+            MipLODBias: total_bias.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX),
             MaxAnisotropy: if aniso {
                 raised_anisotropy(reduction, self.anisotropy.clamp(1, 16), anisotropy_floor())
             } else {
@@ -159,6 +188,8 @@ fn level_bias(first: f32, second: f32) -> f32 {
 
 /// Samplers made with a secondary bias ([`level_bias`]); the first is said.
 static SECOND_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Samplers sharpened with negative upscaler Mip LOD bias; the first is said.
+static UPSCALE_BIAS_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The anisotropy of a sampler the title made anisotropic: at least `floor`
 /// (0: the title's own) where it filters plainly (`reduction` 0), not where
@@ -216,6 +247,22 @@ fn second_lod_bias() -> bool {
         let words = ["0", "off", "false", "no", "1", "on", "true", "yes"];
         !clancy_core::switch::word_in("CLANCY_SECOND_LOD_BIAS", std::env::var_os("CLANCY_SECOND_LOD_BIAS").as_deref(), &words)
             .is_some_and(|w| off.contains(&w))
+    })
+}
+
+/// `CLANCY_UPSCALE_LOD_BIAS`: adds `log2(render / output)` to plain anisotropic
+/// mipmapped samplers when upscaling below 100% scale; on unless `0`/`off`/`false`/`no`.
+fn upscale_lod_bias_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = ["0", "off", "false", "no"];
+        let words = ["0", "off", "false", "no", "1", "on", "true", "yes"];
+        !clancy_core::switch::word_in(
+            "CLANCY_UPSCALE_LOD_BIAS",
+            std::env::var_os("CLANCY_UPSCALE_LOD_BIAS").as_deref(),
+            &words,
+        )
+        .is_some_and(|w| off.contains(&w))
     })
 }
 
@@ -370,5 +417,41 @@ mod tests {
         // A legal mode is kept.
         w[6] = 5;
         assert_eq!(console(&w, false).AddressU, D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE);
+    }
+
+    #[test]
+    fn upscale_lod_bias_sharpens_only_plain_anisotropic_mipmapped_samplers() {
+        let mut fields = Fields {
+            mag: 3,
+            min: 3,
+            mip: 2,
+            mode: 0,
+            address: [1, 1, 1],
+            anisotropy: 8,
+            compare: 0,
+            min_lod: 0.0,
+            max_lod: 1000.0,
+            bias: 0.0,
+            border: [0.0; 4],
+        };
+        // Performance (0.5): log2(0.5) == -1.0.
+        assert!((fields.host_with_scale(true, Some(0.5)).MipLODBias - (-1.0)).abs() < 1e-5);
+        // Quality (~0.667): ~ -0.584.
+        let q = fields.host_with_scale(true, Some(0.667)).MipLODBias;
+        assert!((q - 0.667f32.log2()).abs() < 1e-5);
+        // Native (1.0) or None: untouched.
+        assert_eq!(fields.host_with_scale(true, Some(1.0)).MipLODBias, 0.0);
+        assert_eq!(fields.host_with_scale(true, None).MipLODBias, 0.0);
+        // Shadow comparison sampler: untouched.
+        fields.compare = 4;
+        assert_eq!(fields.host_with_scale(true, Some(0.5)).MipLODBias, 0.0);
+        fields.compare = 0;
+        // Bilinear (non-anisotropic) sampler: untouched.
+        fields.min = 1;
+        assert_eq!(fields.host_with_scale(true, Some(0.5)).MipLODBias, 0.0);
+        // Point-mip sampler: untouched.
+        fields.min = 3;
+        fields.mip = 1;
+        assert_eq!(fields.host_with_scale(true, Some(0.5)).MipLODBias, 0.0);
     }
 }

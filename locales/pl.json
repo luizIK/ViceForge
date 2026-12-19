@@ -301,6 +301,8 @@
         "setting.deepsurface_quality.label": "Głębokie powierzchnie",
         "setting.depth_of_field.about": "Rozmycie tego, co nie jest ostre, także przy celowaniu i w scenach. Wyłączenie zostawia wszystko ostre. Tylko wersja gry 1.0.2.1.",
         "setting.depth_of_field.label": "Głębia ostrości",
+        "setting.heat_haze.about": "Zniekształcenie termiczne nad gorącymi powierzchniami i wydechami. Wyłączenie pomija przebieg HeatHaze. Tylko wersja 1.0.2.1 gry.",
+        "setting.heat_haze.label": "Falowanie ciepła",
         "setting.desired_fps.about": "Liczba klatek przechowywana przez grę obok limitu; nie znaleziono miejsca, w którym jest odczytywana.",
         "setting.desired_fps.label": "Docelowe FPS",
         "setting.directional_screen_space_shadow_quality.about": "Jakość cieni słońca w przestrzeni ekranu.",

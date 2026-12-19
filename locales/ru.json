@@ -304,6 +304,8 @@
         "setting.deepsurface_quality.label": "Деформация поверхностей",
         "setting.depth_of_field.about": "Размытие того, что не в фокусе, также при прицеливании и в сценах. «Выкл» оставляет всё резким. Только версия игры 1.0.2.1.",
         "setting.depth_of_field.label": "Глубина резкости",
+        "setting.heat_haze.about": "Тепловое искажение над горячими поверхностями и выхлопами. Отключение пропускает проход HeatHaze. Только сборка игры 1.0.2.1.",
+        "setting.heat_haze.label": "Марево жары",
         "setting.desired_fps.about": "Целевой FPS рядом с лимитом кадров; чтение этой опции в игре не найдено.",
         "setting.desired_fps.label": "Желаемый FPS",
         "setting.directional_screen_space_shadow_quality.about": "Качество экранных теней от солнца.",

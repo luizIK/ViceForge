@@ -381,7 +381,16 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     // for by name (the runtime offers it there but picks it by itself only on RX 9000). On an
     // 8 GB card the launcher's FSR 3.1 (or CLANCY_FSR_VERSION=3) costs less card memory (#987).
     let by_default = asked.is_none();
+    let explicit_fsr4_model = library == ffx::Library::Amd
+        && crate::fsr4_models::chosen() != crate::fsr4_models::Fsr4Model::Auto;
     let asked = asked.or_else(|| {
+        if explicit_fsr4_model {
+            tracing::info!(
+                model = crate::fsr4_models::chosen().short(),
+                "FSR: selecting version 4 for CLANCY_FSR4_MODEL"
+            );
+            return Some("4".to_owned());
+        }
         let default = default_version(
             library == ffx::Library::Amd && clancy_shader::emit::host_is_amd_now(),
             crate::amdgen::host(),
@@ -392,85 +401,101 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         );
         Some(default.to_owned())
     });
-    let mut override_desc = asked
-        .and_then(|want| {
-            ffx::versions(library, ffx::CREATE_UPSCALE)
-                .into_iter()
-                .find(|(_, name)| name == &want || name.starts_with(&format!("{want}.")))
-                .map(|(id, name)| {
-                    tracing::info!(requested = %want, selected = %name, id = format_args!("{id:#x}"), "FSR: overriding upscaler version (CLANCY_FSR_VERSION)");
-                    ffx::OverrideVersion {
-                        header: Header::new(ffx::OVERRIDE_VERSION),
-                        version_id: id,
-                    }
-                })
-        });
-    if version.is_some() {
-        if let Some(ref mut ov) = override_desc {
-            version_desc.header.next = &mut ov.header;
-        }
-        backend.header.next = &mut version_desc.header;
-    } else if let Some(ref mut ov) = override_desc {
-        backend.header.next = &mut ov.header;
-    }
-    let mut create = CreateUpscale {
-        header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
-        flags: if library == ffx::Library::Amd && without_auto_exposure() {
-            title.flags & !AUTO_EXPOSURE
-        } else {
-            title.flags
-        },
-        max_render: title.max_render,
-        max_upscale: title.max_upscale,
-        message: Some(message as Message),
-    };
-    let mut context: ffx::Context = std::ptr::null_mut();
-    // (What the context takes of the card is in no pool of the account:
-    // the system's figures around its making say it.)
-    let memory = |when| {
-        if let Some(host) = crate::host::host() {
-            host.log_video_memory(when);
-        }
-    };
-    memory("right before the upscaler's FidelityFX context is made");
-    // SAFETY: the runtime's call with a chain of our descriptions, alive
-    // for the call.
-    let mut result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
-    // A version asked for by default that the runtime will not make on this card: once more
-    // with none asked, its own pick, before FSR is refused. A version the user asked for is not
-    // second-guessed.
-    if by_default && override_desc.is_some() && (result != ffx::OK || context.is_null()) {
-        tracing::warn!(?result, "FSR: the runtime refused the version asked for by default; making its own pick");
-        if !context.is_null() {
-            // A context made in spite of the failure is the runtime's to take back.
-            // SAFETY: a context the runtime made, used by nothing.
-            let destroyed = unsafe { (api.destroy)(&mut context, std::ptr::null()) };
-            if destroyed != ffx::OK {
-                tracing::warn!(result = destroyed, "FSR: the refused context could not be destroyed");
-            }
-            context = std::ptr::null_mut();
-        }
-        // The chain made again without the override, every pointer in it taken afresh.
+    let mut create_context = || {
+        let mut override_desc = asked
+            .as_ref()
+            .and_then(|want| {
+                ffx::versions(library, ffx::CREATE_UPSCALE)
+                    .into_iter()
+                    .find(|(_, name)| name == want || name.starts_with(&format!("{want}.")))
+                    .map(|(id, name)| {
+                        tracing::info!(requested = %want, selected = %name, id = format_args!("{id:#x}"), "FSR: overriding upscaler version (CLANCY_FSR_VERSION)");
+                        ffx::OverrideVersion {
+                            header: Header::new(ffx::OVERRIDE_VERSION),
+                            version_id: id,
+                        }
+                    })
+            });
         if version.is_some() {
-            version_desc.header.next = std::ptr::null_mut();
+            if let Some(ref mut ov) = override_desc {
+                version_desc.header.next = &mut ov.header;
+            }
             backend.header.next = &mut version_desc.header;
-        } else {
-            backend.header.next = std::ptr::null_mut();
+        } else if let Some(ref mut ov) = override_desc {
+            backend.header.next = &mut ov.header;
         }
-        create.header.next = &mut backend.header;
-        // SAFETY: as above, the same chain without the override.
-        result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
-    }
-    memory("right after the upscaler's FidelityFX context is made");
+        let mut create = CreateUpscale {
+            header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
+            flags: if library == ffx::Library::Amd && without_auto_exposure() {
+                title.flags & !AUTO_EXPOSURE
+            } else {
+                title.flags
+            },
+            max_render: title.max_render,
+            max_upscale: title.max_upscale,
+            message: Some(message as Message),
+        };
+        let mut context: ffx::Context = std::ptr::null_mut();
+        // (What the context takes of the card is in no pool of the account:
+        // the system's figures around its making say it.)
+        let memory = |when| {
+            if let Some(host) = crate::host::host() {
+                host.log_video_memory(when);
+            }
+        };
+        memory("right before the upscaler's FidelityFX context is made");
+        // SAFETY: the runtime's call with a chain of our descriptions, alive
+        // for the call.
+        let mut result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+        // A version asked for by default that the runtime will not make on this card: once more
+        // with none asked, its own pick, before FSR is refused. A version the user asked for is not
+        // second-guessed.
+        if by_default && !explicit_fsr4_model && override_desc.is_some() && (result != ffx::OK || context.is_null()) {
+            tracing::warn!(?result, "FSR: the runtime refused the version asked for by default; making its own pick");
+            if !context.is_null() {
+                // A context made in spite of the failure is the runtime's to take back.
+                // SAFETY: a context the runtime made, used by nothing.
+                let destroyed = unsafe { (api.destroy)(&mut context, std::ptr::null()) };
+                if destroyed != ffx::OK {
+                    tracing::warn!(result = destroyed, "FSR: the refused context could not be destroyed");
+                }
+                context = std::ptr::null_mut();
+            }
+            // The chain made again without the override, every pointer in it taken afresh.
+            if version.is_some() {
+                version_desc.header.next = std::ptr::null_mut();
+                backend.header.next = &mut version_desc.header;
+            } else {
+                backend.header.next = std::ptr::null_mut();
+            }
+            create.header.next = &mut backend.header;
+            // SAFETY: as above, the same chain without the override.
+            result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+        }
+        memory("right after the upscaler's FidelityFX context is made");
+        (context, result, create.flags)
+    };
+    let ((mut context, result, create_flags), fsr4_model) = if library == ffx::Library::Amd {
+        crate::fsr4_models::making(create_context)
+    } else {
+        (create_context(), None)
+    };
     if result != ffx::OK || context.is_null() {
         return refused("the runtime refused it", result);
     }
     CREATED.fetch_add(1, Relaxed);
-    let running = ffx::provider(library, &mut context);
+    let running = ffx::provider(library, &mut context).map(|ver| {
+        if explicit_fsr4_model && ver.starts_with("4.") {
+            if let Some(m) = fsr4_model {
+                return format!("{ver} ({})", m.short());
+            }
+        }
+        ver
+    });
     tracing::info!(
-        flags = format_args!("{:#x}", create.flags),
+        flags = format_args!("{:#x}", create_flags),
         title_flags = format_args!("{:#x}", title.flags),
-        auto_exposure = create.flags & AUTO_EXPOSURE != 0,
+        auto_exposure = create_flags & AUTO_EXPOSURE != 0,
         pre_exposure = if library == ffx::Library::Amd {
             pre_exposure_override()
         } else {
@@ -479,6 +504,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         max_render = format_args!("{}x{}", title.max_render[0], title.max_render[1]),
         max_upscale = format_args!("{}x{}", title.max_upscale[0], title.max_upscale[1]),
         headers = version.map_or("none".to_owned(), |v| format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3FF, v & 0xFFF)),
+        fsr4_model = fsr4_model.map(crate::fsr4_models::Fsr4Model::short).unwrap_or("-"),
         runs = running.as_deref().unwrap_or("?"),
         "{name}: the title's upscaler context made"
     );

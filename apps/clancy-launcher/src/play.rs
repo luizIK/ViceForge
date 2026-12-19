@@ -175,7 +175,11 @@ pub fn stack_of(s: &Settings, layer: Option<&Layer>, nvidia: bool, log: &str) ->
             with("DLSS", Some(version.to_owned()), get("upscaler_mode"))
         }
         Some("fsr") => {
-            let named = (s.get("fsr_version") == "3.1").then(|| "3.1".to_owned());
+            let named = match s.get("fsr_version") {
+                "3.1" => Some("3.1".to_owned()),
+                "4_lite" => Some("4 Lite".to_owned()),
+                _ => None,
+            };
             with("FSR", seen.fsr.clone().or(named), get("upscaler_mode"))
         }
         _ => "off (the game's own)".to_owned(),
@@ -734,8 +738,13 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     }
     if has_fsr(Some(layer)) {
         set(&mut e, "CLANCY_FSR_PATH", bin.join("fsr").display().to_string());
-        if s.get("fsr_version") == "3.1" {
-            set(&mut e, "CLANCY_FSR_VERSION", "3".into());
+        match s.get("fsr_version") {
+            "3.1" => set(&mut e, "CLANCY_FSR_VERSION", "3".into()),
+            "4_lite" => {
+                set(&mut e, "CLANCY_FSR_VERSION", "4".into());
+                set(&mut e, "CLANCY_FSR4_MODEL", "lite".into());
+            }
+            _ => {}
         }
     }
     // Off by default in the layer, asked for on the Graphics page: a 16x anisotropy floor for the
@@ -1478,6 +1487,8 @@ mod tests {
         assert_eq!((stack.upscaler.as_str(), stack.frame_generation.as_str()), ("FSR 4.1.2 quality", "off"));
         // Without the log, FSR's version is what the choice says, or none.
         assert_eq!(stack_of(&s, Some(&layer), false, "").upscaler, "FSR quality");
+        s.set("fsr_version", "4_lite");
+        assert_eq!(stack_of(&s, Some(&layer), false, "").upscaler, "FSR 4 Lite quality");
         s.set("fsr_version", "3.1");
         assert_eq!(stack_of(&s, Some(&layer), false, "").upscaler, "FSR 3.1 quality");
         // Intel's frame generation: asked for and got, with its version; not got, off.

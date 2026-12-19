@@ -302,6 +302,8 @@
         "setting.deepsurface_quality.label": "Deep surface quality",
         "setting.depth_of_field.about": "The blur of what is out of focus, also when aiming and in scenes. Off keeps everything sharp. Game build 1.0.2.1 only.",
         "setting.depth_of_field.label": "Depth of field",
+        "setting.heat_haze.about": "Heat shimmer distortion over hot surfaces and exhausts. Off skips the HeatHaze pass. Game build 1.0.2.1 only.",
+        "setting.heat_haze.label": "Heat haze",
         "setting.desired_fps.about": "A frame rate the title keeps beside the cap; no reader of it was found.",
         "setting.desired_fps.label": "Desired frame rate",
         "setting.directional_screen_space_shadow_quality.about": "Quality of the sun's screen-space shadows.",

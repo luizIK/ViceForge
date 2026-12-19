@@ -366,6 +366,34 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { clancy_hle::vehicle::install(&hash, image.base()) };
+    // ViceForge 4.1.0 (PengVIn Pacote 1): native AVX2/FMA hot-jobs, long-session
+    // stability patches (`atMemoryPool` 4x, constant-heap overflow tail) and visual
+    // fixes (underwater glass, phone exposure easing, HDR calibration startup race).
+    let image_size = image.info().size_of_image as usize;
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { crate::native_jobs::install(&hash, image.base()) };
+    let constant_heap_tail_mb = if clancy_gpu::amdgen::first_card_vram_bytes().is_some_and(|b| b > (10u64 << 30)) {
+        64
+    } else {
+        32
+    };
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { clancy_loader::constant_heap::install(&hash, image.base(), image_size, constant_heap_tail_mb) };
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { clancy_loader::glass_scene::install(&hash, image.base(), image_size) };
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { clancy_loader::phone_exposure::install(&hash, image.base(), image_size) };
+    if clancy_gpu::hdr::hdr_enabled() {
+        // SAFETY: mapped title image; no title thread runs yet.
+        unsafe {
+            clancy_loader::hdr_calibration::install(
+                &hash,
+                image.base(),
+                image_size,
+                !cfg!(feature = "diagnostics"),
+            );
+        }
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -378,8 +406,10 @@ pub fn run(
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
     // Start only after setup succeeds, immediately before title code can run.
-    // The guard joins its worker before the mapped image is released.
-    let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
+    // The guards join their workers before the mapped image is released.
+    // SAFETY: mapped title image; no title thread runs yet; guard drops before `image`.
+    let _at_pool = unsafe { clancy_loader::at_pool::install(&hash, image.base(), image_size) };
+    let _title_watchdog = quiet_title_watchdog(image.base(), image_size, &original_hash);
     // SAFETY: imports are bound; from here on we run title code.
     let main =
         unsafe { image.clone().spawn_main(dlls, clancy_hle::modules::placement::title_thread)? };
@@ -388,6 +418,7 @@ pub fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     drop(_title_watchdog);
+    drop(_at_pool);
     println!("title exited with {code}");
     Ok(())
 }
@@ -1244,8 +1275,18 @@ impl Drop for QuietTitleWatchdog {
     }
 }
 
-fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) -> Option<QuietTitleWatchdog> {
-    if !std::env::var("CLANCY_TITLE_WATCHDOG").is_ok_and(|v| v.trim() == "0") {
+fn quiet_title_watchdog(base: usize, size: usize, hash: &blake3::Hash) -> Option<QuietTitleWatchdog> {
+    if !std::env::var("CLANCY_TITLE_WATCHDOG").is_ok_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "hold")
+    }) {
+        return None;
+    }
+    let hex = hash.to_hex();
+    // Preferred (PengVIn): clean load-time patch of the 30 s loops, 300 s heartbeat check,
+    // and hang handler trap (zero background polling thread).
+    // SAFETY: mapped title image; no title thread runs yet.
+    if unsafe { clancy_loader::watchdog::hold(&hex, base, size) } {
+        eprintln!("CLANCY_TITLE_WATCHDOG=0: the title's 30 s and 300 s watchdogs are held at load time");
         return None;
     }
     let Some(flag) = clancy_loader::watchdog_quit_flag(base, hash) else {

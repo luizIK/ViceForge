@@ -482,6 +482,9 @@ fn load(library: Library) -> Result<String, String> {
         }
     };
     let _ = API[library.index()].set(api);
+    if library == Library::Amd {
+        hook_amd_upscaler_models(&path);
+    }
     let names = |kind| {
         let v: Vec<String> = versions(library, kind).into_iter().map(|(_, name)| name).collect();
         if v.is_empty() { "none".to_owned() } else { v.join(", ") }
@@ -495,6 +498,59 @@ fn load(library: Library) -> Result<String, String> {
         // (DittoSR lists no frame generation versions: its own context is
         // made where its ini has `frame_gen=1`.)
         Library::Ditto => Ok(format!("DittoSR {path}; upscaler versions {upscaler}")),
+    }
+}
+
+/// Maps `amd_fidelityfx_upscaler_dx12.dll` beside the loader (if present) and hooks its
+/// four FSR 4 provider vtables so `CLANCY_FSR4_MODEL` (e.g. `lite`) selects the network
+/// before the loader's first `ffxQuery` or `ffxCreateContext`.
+fn hook_amd_upscaler_models(loader_path: &str) {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleHandleW, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
+    };
+    let Some(dir) = std::path::Path::new(loader_path).parent() else { return };
+    let upscaler = dir.join("amd_fidelityfx_upscaler_dx12.dll");
+    if !upscaler.is_file() {
+        return;
+    }
+    let name_w = wide("amd_fidelityfx_upscaler_dx12.dll");
+    // SAFETY: NUL-terminated UTF-16 module name/path. Keeping a reference via
+    // `LoadLibraryExW` ensures `amd_fidelityfx_loader_dx12.dll` reuses this hooked module.
+    let module = unsafe {
+        let existing = GetModuleHandleW(name_w.as_ptr());
+        if !existing.is_null() {
+            existing
+        } else {
+            let full_w = wide(&upscaler.display().to_string());
+            LoadLibraryExW(full_w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH)
+        }
+    };
+    if module.is_null() {
+        tracing::warn!(path = %upscaler.display(), "FSR 4: could not load upscaler DLL to hook model selector");
+        return;
+    }
+    // SAFETY: `module` is the mapped `amd_fidelityfx_upscaler_dx12.dll`; no context exists yet.
+    match unsafe { crate::fsr4_models::hook(module as usize) } {
+        Ok(()) => {
+            let chosen = crate::fsr4_models::chosen();
+            tracing::info!(
+                model = chosen.short(),
+                "FSR 4: model selector hooked (CLANCY_FSR4_MODEL={})",
+                chosen.short()
+            );
+        }
+        Err(why) if why.contains("outside .text") => {
+            tracing::info!(
+                %why,
+                "FSR 4: upscaler provider vtable already hooked externally (e.g. OptiScaler); letting it control FSR 4 model selection"
+            );
+        }
+        Err(why) => {
+            tracing::warn!(
+                %why,
+                "FSR 4: upscaler DLL uses its own model selection (CLANCY_FSR4_MODEL has no effect)"
+            );
+        }
     }
 }
 

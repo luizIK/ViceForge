@@ -17,8 +17,28 @@ Changes introduced in ViceForge (on top of Clancy 1.9.8) include:
 - Native "Quit to Desktop" integration in the in-game pause menu and F10 menu
   using clean Xbox lifecycle shutdown (overlay/pausebar.rs, pausequit.rs).
 - ViceForge Launcher UI, theming, live telemetry strip, session log rotation,
-  and removal of upstream Clancy branding, donation links, Discord links, and
-  upstream auto-updater (apps/clancy-launcher).
+  GitHub Issues log reporting, SHA-256 verified auto-updater targeting
+  luizIK/ViceForge Releases, and removal of upstream Clancy branding, donation
+  links, Discord links, and upstream auto-updater (apps/clancy-launcher).
+- PengVIn v0.3.0 (rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b, commit 9293224,
+  GPL-3.0-or-later) adaptations introduced in ViceForge 4.1.0 (18/12/2026):
+  - FSR 4 neural network provider selector via MSVC x64 RTTI vtable patching,
+    unlocking FSR 4 Lite INT8 (`ffxProvider_FSR4Lite_Int8`) on RDNA 2 cards
+    (crates/clancy-gpu/src/fsr4_models.rs, ffx.rs, fsr.rs, clancy-launcher).
+  - Automatic negative Mip LOD bias (`log2(render / output)`) on anisotropic
+    mipmapped world samplers while upscaling (crates/clancy-gpu/src/sampler.rs).
+  - True Depth of Field pass skip (`+0x574_5131` live toggle stub) and Heat Haze
+    predicate toggle (`+0xAA_1290`) (crates/clancy-hle/src/screenfx.rs).
+  - Native AVX2+FMA+POPCNT replacements for four CPU-hot title routines
+    (`index_lookup`, `sphere_select`, `recycle_buckets`, `release_dependencies`,
+    apps/clancy/src/native_jobs.rs).
+  - Long-session stability and visual polish patches: `atMemoryPool` 4x growth
+    to 80,000 entries (at_pool.rs), on-demand constant-heap overflow tail
+    (constant_heap.rs), underwater glass scene-copy fix (glass_scene.rs), phone
+    auto-exposure easing fix (phone_exposure.rs), HDR calibration startup-race
+    fix (hdr_calibration.rs), and load-time 30 s / 300 s watchdog hold
+    (watchdog.rs, originally credited to pengvin-linux-nvidia contributors
+    Kowalski & Sqaarf).
 
 Below is the complete upstream NOTICE from Clancy, preserved in full:
 

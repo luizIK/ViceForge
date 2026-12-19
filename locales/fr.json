@@ -305,6 +305,8 @@
         "setting.deepsurface_quality.label": "Surfaces profondes",
         "setting.depth_of_field.about": "Le flou de ce qui n'est pas au point, aussi en visant et dans les scènes. Désactivé garde tout net. Version 1.0.2.1 du jeu uniquement.",
         "setting.depth_of_field.label": "Profondeur de champ",
+        "setting.heat_haze.about": "Distorsion thermique au-dessus des surfaces chaudes et des échappements. Désactivé ignore la passe HeatHaze. Version 1.0.2.1 du jeu uniquement.",
+        "setting.heat_haze.label": "Brume de chaleur",
         "setting.desired_fps.about": "Fréquence d'images conservée par le titre hors plafond ; aucun lecteur trouvé.",
         "setting.desired_fps.label": "IPS souhaités",
         "setting.directional_screen_space_shadow_quality.about": "Qualité des ombres solaires en espace écran.",

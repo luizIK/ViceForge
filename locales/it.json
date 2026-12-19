@@ -302,6 +302,8 @@
         "setting.deepsurface_quality.label": "Qualità delle superfici profonde",
         "setting.depth_of_field.about": "La sfocatura di ciò che è fuori fuoco, anche mirando e nelle scene. Disattivato lascia tutto nitido. Solo versione 1.0.2.1 del gioco.",
         "setting.depth_of_field.label": "Profondità di campo",
+        "setting.heat_haze.about": "Distorsione termica sopra superfici calde e scarichi. Disattivato salta il passaggio HeatHaze. Solo build 1.0.2.1 del gioco.",
+        "setting.heat_haze.label": "Foschia di calore",
         "setting.desired_fps.about": "Un frame rate che il gioco mantiene accanto al limite; non è stato trovato nessun lettore.",
         "setting.desired_fps.label": "Frame rate desiderato",
         "setting.directional_screen_space_shadow_quality.about": "Qualità delle ombre screen-space del sole.",

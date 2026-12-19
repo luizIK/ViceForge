@@ -1,6 +1,13 @@
 //! The title's screen effects that can be turned off, build 1.0.2.1 only:
-//! the settings' `vignette`, `film_grain`, `lens_flares` and
-//! `depth_of_field` rows.
+//! the settings' `vignette`, `film_grain`, `lens_flares`, `depth_of_field`
+//! and `heat_haze` rows.
+//!
+//! `depth_of_field` also installs a live pass-skip stub at `+0x574_5131`
+//! (adapted from PengVIn, GPL-3.0-or-later) that writes 0 to the DoF mode
+//! field when off so the title skips the entire DoF shader pass (recovering
+//! GPU time), while keeping the `f/1000` neutraliser as fallback.
+//! `heat_haze` detours the title's HeatHaze predicate at `+0xAA_1290`
+//! (adapted from PengVIn) so turning it off skips the HeatHaze pass cleanly.
 //!
 //! Once a frame the title builds its post-processing settings from the
 //! frame's time-of-day values (one `f32` a variable) and the vignettes asked
@@ -74,6 +81,16 @@ const CLOSED: f32 = 1000.0;
 /// and `postfx_dof_fnumber`.
 const DEPTH_OF_FIELD: &[Neutral] = &[(0x298, 1, 1.0), (0x29b, 1, CLOSED)];
 
+/// `0x145745131: mov [rsi+0x1b8], eax`, stores the frame's Depth of Field mode
+/// (0 skips the entire DoF shader pipeline; adapted from PengVIn).
+const DOF_MODE_STORE: usize = 0x0574_5131;
+const DOF_MODE_STORE_CODE: [u8; 6] = [0x89, 0x86, 0xB8, 0x01, 0x00, 0x00];
+
+/// `0x140AA1290: push rsi; sub rsp, 0x20`, the title's HeatHaze predicate
+/// checked for both the pass decision and its shader flag (adapted from PengVIn).
+const HEAT_HAZE_PREDICATE: usize = 0x00AA_1290;
+const HEAT_HAZE_ENTRY: [u8; 5] = [0x56, 0x48, 0x83, 0xEC, 0x20];
+
 /// A screen effect of the title's with a row of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
@@ -81,18 +98,27 @@ pub enum Effect {
     FilmGrain,
     LensFlares,
     DepthOfField,
+    HeatHaze,
 }
 
 impl Effect {
-    pub const ALL: [Effect; 4] = [Effect::Vignette, Effect::FilmGrain, Effect::LensFlares, Effect::DepthOfField];
+    pub const ALL: [Effect; 5] = [
+        Effect::Vignette,
+        Effect::FilmGrain,
+        Effect::LensFlares,
+        Effect::DepthOfField,
+        Effect::HeatHaze,
+    ];
 
-    /// The variables that leave it out, and their values.
+    /// The variables that leave it out, and their values (empty for effects
+    /// handled by their own detour rather than time-of-day variables).
     const fn neutral(self) -> &'static [Neutral] {
         match self {
             Effect::Vignette => VIGNETTE,
             Effect::FilmGrain => FILM_GRAIN,
             Effect::LensFlares => LENS_FLARES,
             Effect::DepthOfField => DEPTH_OF_FIELD,
+            Effect::HeatHaze => &[],
         }
     }
 }
@@ -101,6 +127,8 @@ impl Effect {
 static OFF: [AtomicBool; Effect::ALL.len()] = [const { AtomicBool::new(false) }; Effect::ALL.len()];
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static RETURN_STUB: AtomicUsize = AtomicUsize::new(0);
+static HEAT_HAZE_ORIG: AtomicUsize = AtomicUsize::new(0);
+static HEAT_HAZE_ENV_OFF: AtomicBool = AtomicBool::new(false);
 
 /// What [`drop_vignettes`] writes over in one vignette: whether it is
 /// enabled (+0x18) and its strength (+0x30).
@@ -240,15 +268,57 @@ unsafe extern "C" fn built(_rax: u64, back_to: *mut u64) {
     });
 }
 
-/// Redirects the call that builds the post-processing settings, if the image
-/// is build 1.0.2.1 (`blake3_hex`).
+/// Position-independent x86-64 stub for `DOF_MODE_STORE` (`mov [rsi+0x1b8], eax`):
+/// reads the `AtomicBool` at `off_flag_addr` without clobbering any register or
+/// EFLAGS; when non-zero (DoF off), writes `0` so the title skips the entire DoF
+/// shader pass, otherwise executes the original `mov [rsi+0x1b8], eax`.
+fn dof_mode_stub(off_flag_addr: usize) -> [u8; 38] {
+    let addr = (off_flag_addr as u64).to_le_bytes();
+    [
+        0x9C, // pushfq
+        0x52, // push rdx
+        0x48, 0xBA, addr[0], addr[1], addr[2], addr[3], addr[4], addr[5], addr[6], addr[7], // mov rdx, off_flag_addr
+        0x80, 0x3A, 0x00, // cmp byte ptr [rdx], 0
+        0x5A, // pop rdx
+        0x74, 0x0C, // je +12 (to original store)
+        0xC7, 0x86, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // mov dword ptr [rsi+0x1b8], 0
+        0x9D, // popfq
+        0xC3, // ret
+        0x89, 0x86, 0xB8, 0x01, 0x00, 0x00, // mov dword ptr [rsi+0x1b8], eax
+        0x9D, // popfq
+        0xC3, // ret
+    ]
+}
+
+extern "win64" fn heat_haze_active(view: *const u8) -> u8 {
+    if is_off(Effect::HeatHaze) || HEAT_HAZE_ENV_OFF.load(Ordering::Relaxed) {
+        return 0;
+    }
+    // SAFETY: `HEAT_HAZE_ORIG` is populated by `clancy_loader::detour` before the jump is placed.
+    let original: extern "win64" fn(*const u8) -> u8 =
+        unsafe { std::mem::transmute(HEAT_HAZE_ORIG.load(Ordering::Acquire)) };
+    original(view)
+}
+
+fn env_is_off(var: &str) -> bool {
+    std::env::var(var).is_ok_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+/// Redirects the call that builds the post-processing settings, installs the
+/// true Depth-of-Field pass-skip stub (`+0x574_5131`), and detours the HeatHaze
+/// predicate (`+0xAA_1290`), if the image is build 1.0.2.1 (`blake3_hex`).
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
-        tracing::warn!("screen effects: not for this build, the vignette, film grain, lens flares and depth of field options do nothing");
+        tracing::warn!("screen effects: not for this build, the vignette, film grain, lens flares, depth of field and heat haze options do nothing");
         return;
+    }
+    if env_is_off("CLANCY_HEAT_HAZE") {
+        HEAT_HAZE_ENV_OFF.store(true, Ordering::Relaxed);
     }
     let stub = match callhook::after_stub(built) {
         Ok(stub) => stub,
@@ -261,8 +331,31 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     RETURN_STUB.store(stub, Ordering::Release);
     // SAFETY: the caller's promise; the bytes are checked to be that call first.
     match unsafe { callhook::redirect_call(base + BUILD_CALL_SITE, base + BUILDER, building) } {
-        Ok(()) => tracing::info!("screen effects: hook installed (F10: vignette, film grain, lens flares, depth of field)"),
+        Ok(()) => tracing::info!("screen effects: hook installed (F10: vignette, film grain, lens flares, depth of field, heat haze)"),
         Err(e) => tracing::warn!(error = %e, "screen effects: not hooked, the vignette, film grain, lens flares and depth of field options do nothing"),
+    }
+    if !env_is_off("CLANCY_DOF_SKIP") {
+        let dof_flag = (&raw const OFF[Effect::DepthOfField as usize]) as usize;
+        let code = dof_mode_stub(dof_flag);
+        // SAFETY: `base + DOF_MODE_STORE` is mapped title code; `call_stub` verifies the exact
+        // 6-byte `mov [rsi+0x1b8], eax` instruction before replacing it, and no title thread runs yet.
+        match unsafe { clancy_loader::call_stub(base + DOF_MODE_STORE, &DOF_MODE_STORE_CODE, &code) } {
+            Ok(()) => tracing::info!("screen effects: true Depth of Field pass-skip stub installed at title+{DOF_MODE_STORE:#x} (CLANCY_DOF_SKIP=0 disables)"),
+            Err(e) => tracing::warn!(error = %e, "screen effects: true DoF pass-skip stub not installed; falling back to lens f-number"),
+        }
+    }
+    // SAFETY: `HEAT_HAZE_ENTRY` is whole instructions with no RIP-relative operands; no title thread runs yet.
+    match unsafe {
+        clancy_loader::detour(
+            base + HEAT_HAZE_PREDICATE,
+            &HEAT_HAZE_ENTRY,
+            &[],
+            heat_haze_active as *const () as usize,
+            &HEAT_HAZE_ORIG,
+        )
+    } {
+        Ok(()) => tracing::info!("screen effects: HeatHaze predicate detoured at title+{HEAT_HAZE_PREDICATE:#x}"),
+        Err(e) => tracing::warn!(error = %e, "screen effects: HeatHaze predicate not detoured"),
     }
 }
 
@@ -293,6 +386,10 @@ mod tests {
         let before = values();
         let mut changed_by_any = Vec::new();
         for effect in Effect::ALL {
+            if effect == Effect::HeatHaze {
+                assert!(effect.neutral().is_empty());
+                continue;
+            }
             let mut now = before.clone();
             let mut saved = Vec::new();
             // SAFETY: an array holding every index named.
@@ -332,7 +429,7 @@ mod tests {
         let before = values();
         let mut now = before.clone();
         let mut saved = Vec::new();
-        let off = [true, false, true, true];
+        let off = [true, false, true, true, false];
         assert_eq!(left_out(off).collect::<Vec<_>>(), [Effect::Vignette, Effect::LensFlares, Effect::DepthOfField]);
         for effect in left_out(off) {
             // SAFETY: an array holding every index named.
@@ -343,7 +440,7 @@ mod tests {
         // SAFETY: as above.
         unsafe { put_back(now.as_mut_ptr(), &mut saved) };
         assert_eq!(now, before);
-        assert_eq!(left_out([false; 4]).count(), 0, "nothing is left out by default");
+        assert_eq!(left_out([false; Effect::ALL.len()]).count(), 0, "nothing is left out by default");
     }
 
     #[test]
@@ -381,5 +478,59 @@ mod tests {
         // SAFETY: as above.
         unsafe { restore_vignettes(table.as_mut_ptr(), &were) };
         assert_eq!(table, before);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dof_mode_stub_stores_eax_when_on_and_zero_when_off_preserving_registers() {
+        use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+            VirtualProtect,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        let flag = AtomicBool::new(false);
+        let stub = dof_mode_stub((&raw const flag) as usize);
+        // Wrapper: extern "win64" fn(rsi_buf: *mut u8, eax_val: u32) -> u64
+        // Sets rsi = rcx, eax = edx, rdx = 0x1122334455667788 (sentinel), calls stub,
+        // returns rdx to verify rdx was untouched.
+        let mut code = Vec::new();
+        code.push(0x56); // push rsi
+        code.extend_from_slice(&[0x48, 0x89, 0xCE]); // mov rsi, rcx
+        code.extend_from_slice(&[0x89, 0xD0]); // mov eax, edx
+        code.extend_from_slice(&[0x48, 0xBA]); // mov rdx, sentinel
+        code.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        // call stub (placed right after wrapper epilogue: 7 bytes ahead)
+        code.extend_from_slice(&[0xE8, 0x05, 0x00, 0x00, 0x00]); // call +5
+        code.extend_from_slice(&[0x48, 0x89, 0xD0]); // mov rax, rdx
+        code.push(0x5E); // pop rsi
+        code.push(0xC3); // ret
+        code.extend_from_slice(&stub);
+
+        // SAFETY: private executable page for this test, freed before returning.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            assert!(!page.is_null());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page.cast::<u8>(), code.len());
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &mut old), 0);
+            FlushInstructionCache(GetCurrentProcess(), page, code.len());
+
+            let run: extern "win64" fn(*mut u8, u32) -> u64 = std::mem::transmute(page);
+            let mut obj = vec![0xAAu8; 0x200];
+
+            // DoF ON (flag == false): writes eax (3) to [rsi + 0x1b8].
+            flag.store(false, Ordering::SeqCst);
+            assert_eq!(run(obj.as_mut_ptr(), 3), 0x1122_3344_5566_7788);
+            assert_eq!(u32::from_le_bytes(obj[0x1b8..0x1bc].try_into().unwrap()), 3);
+
+            // DoF OFF (flag == true): writes 0 to [rsi + 0x1b8].
+            flag.store(true, Ordering::SeqCst);
+            assert_eq!(run(obj.as_mut_ptr(), 3), 0x1122_3344_5566_7788);
+            assert_eq!(u32::from_le_bytes(obj[0x1b8..0x1bc].try_into().unwrap()), 0);
+
+            assert_ne!(VirtualFree(page, 0, MEM_RELEASE), 0);
+        }
     }
 }

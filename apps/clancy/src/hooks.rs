@@ -2548,7 +2548,9 @@ extern "system" fn settings_updated(manager: usize) -> u64 {
     unsafe { clancy_hle::settings::updating(manager) };
     // SAFETY: the function as it was, with its argument.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(SETTINGS_UPDATE.load(Ordering::Acquire)) };
-    original(manager)
+    let result = original(manager);
+    clancy_loader::hdr_calibration::after_update(manager);
+    result
 }
 
 /// In place of `frame_settings_mgr_needs_update(manager)`, the condition
@@ -2557,9 +2559,11 @@ extern "system" fn settings_updated(manager: usize) -> u64 {
 /// (`clancy_hle::settings::asking`), then the condition answers with what
 /// the set left pending. One argument in rcx; `al` returned.
 extern "system" fn settings_asked(manager: usize) -> u64 {
-    // SAFETY: the title's settings manager, at the entry of its update's
-    // condition.
-    unsafe { clancy_hle::settings::asking(manager) };
+    if !clancy_loader::hdr_calibration::holding() {
+        // SAFETY: the title's settings manager, at the entry of its update's
+        // condition.
+        unsafe { clancy_hle::settings::asking(manager) };
+    }
     // SAFETY: the function as it was, with its argument.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(SETTINGS_ASK.load(Ordering::Acquire)) };
     original(manager)

@@ -107,18 +107,24 @@ pub(crate) fn driver_version(umd: i64) -> String {
 /// software, as `crate::host` enumerates them) is an RX 9000 card (RDNA 4), read from DXGI alone,
 /// before the host's device is made: the title's recording threads are set before that.
 pub fn first_card_is_rdna4() -> bool {
-    first_card().is_some_and(|(vendor, device)| vendor == 0x1002 && generation(device) == Some(AmdGen::Rdna4))
+    first_card().is_some_and(|(vendor, device, _)| vendor == 0x1002 && generation(device) == Some(AmdGen::Rdna4))
 }
 
 /// The PCI vendor id of the card the host will pick (as [`first_card_is_rdna4`] finds it), read
 /// before the host's device is made; `None` if DXGI lists none.
 pub fn first_card_vendor() -> Option<u32> {
-    first_card().map(|(vendor, _)| vendor)
+    first_card().map(|(vendor, _, _)| vendor)
 }
 
-/// The vendor and device ids of the first high-performance adapter that is not software: the
-/// card's own ids (`crate::realcard`), not the ones DXGI may give for a disguised card.
-fn first_card() -> Option<(u32, u32)> {
+/// Dedicated video memory in bytes of the first high-performance non-software adapter,
+/// read from DXGI before the host D3D12 device is created.
+pub fn first_card_vram_bytes() -> Option<u64> {
+    first_card().map(|(_, _, vram)| vram)
+}
+
+/// The vendor id, device id, and dedicated VRAM of the first high-performance adapter that is not
+/// software: the card's own ids (`crate::realcard`), not the ones DXGI may give for a disguised card.
+fn first_card() -> Option<(u32, u32, u64)> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory6};
     // SAFETY: plain DXGI enumeration; nothing is kept.
     unsafe {
@@ -130,7 +136,7 @@ fn first_card() -> Option<(u32, u32)> {
             if d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
                 continue;
             }
-            return Some((d.VendorId, d.DeviceId));
+            return Some((d.VendorId, d.DeviceId, d.DedicatedVideoMemory as u64));
         }
     }
     None
