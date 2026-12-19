@@ -2027,6 +2027,24 @@ pub(crate) fn submission() {
     });
 }
 
+/// Immediately trims kept unused mip textures and wakes sparse-heap compaction
+/// when VRAM passes Windows' DXGI budget (`cardmem::trim_spill`). Never drops
+/// shown textures (zero quality regression). Returns `(kept_bytes_freed, moved)`.
+pub(crate) fn trim_spill() -> (u64, u64) {
+    let frame = crate::frame::current();
+    with_mips(|m| {
+        let before_kept = m.store.kept_bytes;
+        m.store.trim();
+        let kept_freed = before_kept.saturating_sub(m.store.kept_bytes);
+        let moved_before = COMPACTED[0].load(Relaxed);
+        if frame != 0 {
+            m.compact_pacer.force_due();
+            compact(m, frame);
+        }
+        (kept_freed, COMPACTED[0].load(Relaxed).saturating_sub(moved_before))
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Compaction.
 //
@@ -2127,6 +2145,13 @@ impl CompactPacer {
     /// Whether `frame` is eligible to inspect heaps and compact.
     fn due(&self, frame: u64) -> bool {
         frame != 0 && frame >= self.next_frame
+    }
+
+    /// Resets stall backoff so an explicit spill-guard trim can inspect sparse
+    /// texture heaps right away.
+    fn force_due(&mut self) {
+        self.stalls = 0;
+        self.next_frame = 0;
     }
 
     /// Heaps did not need compaction on `frame`: reset stall backoff and check

@@ -379,15 +379,9 @@ struct Reuse<H> {
 }
 
 impl<H: Clone> Reuse<H> {
-    /// A range of `size` bytes and its heap, in the heap with the least
-    /// room that holds it, else in a heap made by `make` within the bound
-    /// ([`may_grow`]); `None` for a copy to place otherwise. Counted as
-    /// alive until [`Reuse::give`].
-    fn place(&mut self, size: u64, slack: u64, make: impl FnOnce() -> Option<H>) -> Option<(u64, H, u64, u64)> {
-        if size == 0 || size > LARGEST {
-            return None;
-        }
-        let bytes = size.next_multiple_of(ALIGN);
+    /// Finds a range of `bytes` (already aligned) in an existing heap without
+    /// creating a new one.
+    fn try_place_existing(&mut self, bytes: u64) -> Option<(u64, H, u64, u64)> {
         let found = self
             .heaps
             .iter_mut()
@@ -395,22 +389,47 @@ impl<H: Clone> Reuse<H> {
             .filter_map(|h| h.ranges.find(bytes).map(|at| (h, at)))
             .min_by_key(|(h, _)| h.ranges.room());
         let counts = self.counts;
-        if let Some((h, at)) = found {
-            h.ranges.take(at, bytes);
-            counts.live.fetch_add(bytes, Relaxed);
-            return Some((h.id, h.heap.clone(), at, bytes));
-        }
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, slack) {
-            return None;
-        }
-        let heap = make()?;
+        let (h, at) = found?;
+        h.ranges.take(at, bytes);
+        counts.live.fetch_add(bytes, Relaxed);
+        Some((h.id, h.heap.clone(), at, bytes))
+    }
+
+    /// Whether a new heap may be created for `bytes` within `slack`.
+    fn can_grow(&self, bytes: u64, slack: u64) -> bool {
+        may_grow(self.counts.live.load(Relaxed), self.counts.kept.load(Relaxed), bytes, slack)
+    }
+
+    /// Installs a freshly created `heap` and claims `[0, bytes)` from it.
+    fn install_heap(&mut self, heap: H, bytes: u64) -> (u64, H, u64, u64) {
+        let counts = self.counts;
         counts.kept.fetch_add(HEAP, Relaxed);
         let mut ranges = Ranges::new(HEAP);
         ranges.take(0, bytes);
         counts.live.fetch_add(bytes, Relaxed);
         let id = crate::host::fresh_id();
         self.heaps.push(Reused { id, heap: heap.clone(), ranges, _book: Book { counts } });
-        Some((id, heap, 0, bytes))
+        (id, heap, 0, bytes)
+    }
+
+    /// A range of `size` bytes and its heap, in the heap with the least
+    /// room that holds it, else in a heap made by `make` within the bound
+    /// ([`may_grow`]); `None` for a copy to place otherwise. Counted as
+    /// alive until [`Reuse::give`].
+    #[cfg(test)]
+    fn place(&mut self, size: u64, slack: u64, make: impl FnOnce() -> Option<H>) -> Option<(u64, H, u64, u64)> {
+        if size == 0 || size > LARGEST {
+            return None;
+        }
+        let bytes = size.next_multiple_of(ALIGN);
+        if let Some(placed) = self.try_place_existing(bytes) {
+            return Some(placed);
+        }
+        if !self.can_grow(bytes, slack) {
+            return None;
+        }
+        let heap = make()?;
+        Some(self.install_heap(heap, bytes))
     }
 
     /// `bytes` at `at` of heap `id` placed again from here; a heap left
@@ -553,6 +572,43 @@ fn zero_source() -> Option<&'static ID3D12Resource> {
         .as_ref()
 }
 
+/// Places a range of `size` bytes in `reuse`, releasing the mutex while `make`
+/// creates a new heap (`CreateHeap` + `CreatePlacedResource`) so the submit
+/// thread (`take_clears`) and `Cleared::drop` are never blocked on D3D12
+/// heap allocation calls.
+fn place_unlocked<H: Clone>(
+    reuse: &Mutex<Reuse<H>>,
+    size: u64,
+    slack: u64,
+    make: impl FnOnce() -> Option<H>,
+) -> Option<(u64, H, u64, u64)> {
+    if size == 0 || size > LARGEST {
+        return None;
+    }
+    let bytes = size.next_multiple_of(ALIGN);
+    {
+        let mut guard = reuse.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(placed) = guard.try_place_existing(bytes) {
+            return Some(placed);
+        }
+        if !guard.can_grow(bytes, slack) {
+            return None;
+        }
+    }
+    // Create the new 16 MiB heap outside `REUSE` lock.
+    let new_heap = make()?;
+    let (placed, unused) = {
+        let mut guard = reuse.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(placed) = guard.try_place_existing(bytes) {
+            (placed, Some(new_heap))
+        } else {
+            (guard.install_heap(new_heap, bytes), None)
+        }
+    };
+    drop(unused);
+    Some(placed)
+}
+
 /// A buffer of `size` bytes for an owned copy, in a range of a heap of
 /// ranges placed again (`CLANCY_SLAB_REUSE`): one never placed, or one
 /// freed by another copy and cleared since. `None` for a copy to place or
@@ -561,8 +617,7 @@ pub(crate) fn reuse_buffer(size: u64) -> Option<ID3D12Resource> {
     let host = crate::host::host()?;
     zero_source()?;
     let slack = slack();
-    let (id, h, at, bytes) =
-        REUSE.lock().unwrap_or_else(|e| e.into_inner()).place(size, slack, make_reused)?;
+    let (id, h, at, bytes) = place_unlocked(&REUSE, size, slack, make_reused)?;
     let given_back = |reason: &str| -> Option<ID3D12Resource> {
         // Never used by the card: back as it was (cleared, or never placed).
         let gone = REUSE.lock().unwrap_or_else(|e| e.into_inner()).give(id, at, bytes);
@@ -916,5 +971,26 @@ mod tests {
         assert!(!parse_reuse_on(Some("0"), true));
         assert!(!parse_reuse_on(Some("off"), true));
         assert!(parse_reuse_on(Some("1"), false));
+    }
+
+    #[test]
+    fn place_unlocked_calls_make_without_holding_reuse_mutex() {
+        let r = Mutex::new(reuse());
+        let mut unlocked_during_make = false;
+        let placed = place_unlocked(&r, ALIGN, SLACK, || {
+            unlocked_during_make = r.try_lock().is_ok();
+            Some(42u32)
+        });
+        assert!(unlocked_during_make, "REUSE mutex must be released before creating a heap");
+        let (id, heap, at, bytes) = placed.expect("placed");
+        assert_eq!((heap, at, bytes), (42, 0, ALIGN));
+        // Concurrent heap installed while `make` ran: existing room is reused and extra heap dropped outside lock.
+        let mut second_make_called = false;
+        let placed2 = place_unlocked(&r, ALIGN, SLACK, || {
+            second_make_called = true;
+            Some(99u32)
+        });
+        assert!(!second_make_called, "second placement should reuse existing heap without calling make");
+        assert_eq!(placed2.unwrap().0, id);
     }
 }

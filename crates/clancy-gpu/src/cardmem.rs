@@ -371,10 +371,26 @@ fn spill_look(dedicated: u64, figures: Option<Figures>) {
 }
 
 /// From the host's sweep: the trim the spill guard asked for, if any.
+/// Reclaims empty spare card heaps, cold ReBAR buffer-object copies, idle
+/// alias-pool spare heaps, cached idle temporary RT slabs, and sparse texture
+/// heap slack — without ever demoting `Elevated` residency on `CardTiles` or
+/// `RtPrebuilt`.
 pub(crate) fn trim_spill() {
     if SPILL_TRIM.load(Relaxed) && SPILL_TRIM.swap(false, std::sync::atomic::Ordering::AcqRel) {
         let gone = crate::heaps::let_go_empty_card_spares();
-        tracing::info!(gone, "card memory: past the budget, empty spare card heaps let go (CLANCY_SPILL_GUARD)");
+        let bufobj = crate::shadow::trim_cold_uploaded_mapped_now();
+        let pool = crate::poolheap::trim_spares();
+        let rt_slabs = crate::rt::trim_slab_cache();
+        let (tex_kept_bytes, tex_moved) = crate::mips::trim_spill();
+        tracing::info!(
+            gone,
+            bufobj,
+            pool,
+            rt_slabs,
+            tex_kept_mb = tex_kept_bytes >> 20,
+            tex_moved,
+            "card memory: past the budget, spill trim ran (CLANCY_SPILL_GUARD)"
+        );
     }
 }
 
@@ -795,7 +811,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     // The pool's budget follows a new scene's demand while the card has room
     // (`crate::pager` "The elastic budget"), outside the pressure's lock.
     if let Some(f) = pressure_figures(figures(), clancy_shader::emit::host_is_amd_now()) {
-        crate::pager::elastic_tick(f.used, texture_heap_room(), f.target());
+        crate::pager::elastic_tick(f.used, texture_heap_room(), f.target(), f.budget);
     }
 }
 

@@ -776,5 +776,6 @@ mod span_tests {
         assert!(super::parse_rt_positions_l0(Some("1"), false, false));
         assert_eq!(super::idle_us_for(false), super::IDLE_US);
         assert_eq!(super::idle_us_for(true), super::IDLE_US_TIGHT);
+        assert_eq!(super::IDLE_US_TIGHT, 500_000);
     }
 }

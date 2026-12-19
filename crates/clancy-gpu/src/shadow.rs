@@ -523,6 +523,19 @@ fn upload_mapped_most() -> u64 {
 /// made, copies made as before for room or for want of such memory.
 pub(crate) static UPLOAD_MAPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// Bytes of [`UPLOAD_MAPPED`] currently held by non-evictable `Shadow::owned_copy`
+/// (`taken`) buffers; capped to half of `CLANCY_BUFOBJ_MAPPED_MB` when L0 spill is
+/// active so evictable hot buffer objects (`Shadow::uploaded_copy`) always have
+/// recyclable ReBAR VRAM headroom.
+static UPLOAD_MAPPED_OWNED: AtomicU64 = AtomicU64::new(0);
+
+fn owned_mapped_limit(total_limit: u64, _l0_spill: bool) -> u64 {
+    // Do not artificially halve `UPLOAD_MAPPED` for `owned_copy` (`taken`)
+    // buffers: rejected `taken` buffers fall back to `ownedslab` VRAM
+    // (`+55 MB` card copies) rather than L0 RAM, worsening DXGI budget pressure.
+    total_limit
+}
+
 /// Buffer-object copies spilled to CPU-mapped L0 system memory
 /// (`CLANCY_BUFOBJ_L0_SPILL`) once [`UPLOAD_MAPPED`] reaches its VRAM cap:
 /// `[bytes alive, copies made]`.
@@ -589,17 +602,17 @@ fn upload_mapped_bytes(size: u64) -> u64 {
 }
 
 /// A buffer of `size` bytes (on 64 KiB) in card memory the CPU maps, for a
-/// buffer object's or a taken buffer's copy, where it is to be there
-/// ([`upload_mapped`], [`UPLOAD_MAPPED_MOST`], the card's room by the
-/// layer's budget): the buffer, its mapping and the bytes counted for it.
+/// buffer object's (`owned == false`) or a taken buffer's (`owned == true`) copy,
+/// where it is to be there ([`upload_mapped`], [`UPLOAD_MAPPED_MOST`], the card's
+/// room by the layer's budget): the buffer, its mapping and the bytes counted for it.
 /// The caller sets the copy's `written_in` and `written_counted`.
-fn upload_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, u64)> {
+fn upload_mapped_for(size: u64, owned: bool) -> Option<(ID3D12Resource, *mut u8, u64)> {
     if !upload_mapped() {
         return None;
     }
     let host = host()?;
     // Packed with other copies where it fits one of their heaps.
-    if upload_mapped_reserve(size) {
+    if upload_mapped_reserve_for(size, owned) {
         let placed = crate::copyheaps::mapped_buffer(size, |heap, offset| host.uav_buffer_from(heap, offset, size));
         let mapped = placed.and_then(|buffer| {
             let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -613,11 +626,11 @@ fn upload_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, u64)> {
             UPLOAD_MAPPED[1].fetch_add(1, Ordering::Relaxed);
             return Some((buffer, data, size));
         }
-        UPLOAD_MAPPED[0].fetch_sub(size, Ordering::Relaxed);
+        upload_mapped_release_for(size, owned);
     }
     // Else committed.
     let counted = upload_mapped_bytes(size);
-    if !upload_mapped_reserve(counted) {
+    if !upload_mapped_reserve_for(counted, owned) {
         UPLOAD_MAPPED[2].fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -627,7 +640,7 @@ fn upload_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, u64)> {
             Some((buffer, data, counted))
         }
         None => {
-            UPLOAD_MAPPED[0].fetch_sub(counted, Ordering::Relaxed);
+            upload_mapped_release_for(counted, owned);
             UPLOAD_MAPPED[2].fetch_add(1, Ordering::Relaxed);
             None
         }
@@ -649,8 +662,28 @@ fn upload_mapped_reserve_in(alive: &AtomicU64, bytes: u64, limit: u64) -> bool {
     true
 }
 
-fn upload_mapped_reserve(bytes: u64) -> bool {
-    upload_mapped_reserve_in(&UPLOAD_MAPPED[0], bytes, upload_mapped_most())
+fn upload_mapped_reserve_for(bytes: u64, owned: bool) -> bool {
+    let total = upload_mapped_most();
+    if owned {
+        let owned_cap = owned_mapped_limit(total, bufobj_l0_spill());
+        if !upload_mapped_reserve_in(&UPLOAD_MAPPED_OWNED, bytes, owned_cap) {
+            return false;
+        }
+        if !upload_mapped_reserve_in(&UPLOAD_MAPPED[0], bytes, total) {
+            UPLOAD_MAPPED_OWNED.fetch_sub(bytes, Ordering::Relaxed);
+            return false;
+        }
+        true
+    } else {
+        upload_mapped_reserve_in(&UPLOAD_MAPPED[0], bytes, total)
+    }
+}
+
+fn upload_mapped_release_for(bytes: u64, owned: bool) {
+    UPLOAD_MAPPED[0].fetch_sub(bytes, Ordering::Relaxed);
+    if owned {
+        UPLOAD_MAPPED_OWNED.fetch_sub(bytes, Ordering::Relaxed);
+    }
 }
 
 /// The copies in the card's memory whose CPU side changed since they were
@@ -1754,6 +1787,9 @@ impl Drop for Shadow {
         }
         if self.written_counted != 0 {
             UPLOAD_MAPPED[0].fetch_sub(self.written_counted, Ordering::Relaxed);
+            if self.uploaded.is_none() {
+                UPLOAD_MAPPED_OWNED.fetch_sub(self.written_counted, Ordering::Relaxed);
+            }
         }
         if self.l0_spill_bytes != 0 {
             UPLOAD_L0_SPILL[0].fetch_sub(self.l0_spill_bytes, Ordering::Relaxed);
@@ -1877,38 +1913,39 @@ pub(crate) fn let_go_idle() {
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
-            return;
+            Vec::new()
+        } else {
+            let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+            // With the card's memory at its target, a window whose copy is in
+            // it goes after the shortest wait, whatever the PC's memory says.
+            let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
+            let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
+            // A copy with a side in the PC's memory (all but those mapped in the
+            // card's: a copy in the card's memory has its staging there) goes
+            // sooner with the low-RAM mode on (`crate::lowram`); off, this is
+            // `idle_ms`.
+            let pc_idle_ms = crate::lowram::idle_ms(idle_ms);
+            let idle: Vec<(u64, u64)> = map
+                .iter()
+                .filter(|(_, s)| {
+                    // A window of memory the GPU owns holds its bytes alone:
+                    // kept.
+                    let limit_ms = if s.mapped {
+                        vram_idle_ms
+                    } else if s.card.is_some() {
+                        vram_idle_ms.min(pc_idle_ms)
+                    } else {
+                        pc_idle_ms
+                    };
+                    !s.owned
+                        && Arc::strong_count(s) == 1
+                        && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+                        && crate::host::references(&s.buffer) == 1
+                })
+                .map(|(key, _)| *key)
+                .collect();
+            idle.into_iter().filter_map(|key| map.remove(&key)).collect()
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        // With the card's memory at its target, a window whose copy is in
-        // it goes after the shortest wait, whatever the PC's memory says.
-        let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
-        let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
-        // A copy with a side in the PC's memory (all but those mapped in the
-        // card's: a copy in the card's memory has its staging there) goes
-        // sooner with the low-RAM mode on (`crate::lowram`); off, this is
-        // `idle_ms`.
-        let pc_idle_ms = crate::lowram::idle_ms(idle_ms);
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                // A window of memory the GPU owns holds its bytes alone:
-                // kept.
-                let limit_ms = if s.mapped {
-                    vram_idle_ms
-                } else if s.card.is_some() {
-                    vram_idle_ms.min(pc_idle_ms)
-                } else {
-                    pc_idle_ms
-                };
-                !s.owned
-                    && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(key, _)| *key)
-            .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -1923,7 +1960,13 @@ pub(crate) fn let_go_idle() {
         // in-flight submissions complete (never blocks the submit thread).
         crate::host::retire_release(shadow.len as usize, shadow);
     }
-    trim_cold_uploaded_mapped();
+    let _ = trim_cold_uploaded_mapped(false);
+}
+
+/// Immediately runs cold ReBAR buffer-object eviction (used by `cardmem::trim_spill`
+/// when VRAM passes Windows' DXGI budget), returning the number of copies evicted.
+pub(crate) fn trim_cold_uploaded_mapped_now() -> usize {
+    trim_cold_uploaded_mapped(true)
 }
 
 /// Evicts cold ReBAR VRAM buffer-object copies (`Shadow::uploaded_copy` with
@@ -1934,28 +1977,35 @@ pub(crate) fn let_go_idle() {
 /// and that are held solely by `BUFFERS` (no in-flight list, no pending send, no
 /// descriptor heap view slot) are cleared; if touched again later, `lookup` recreates
 /// the copy (spilling straight to L0 RAM while VRAM stays tight) and uploads title
-/// memory on first use. Rate-limited to at most once per second.
-fn trim_cold_uploaded_mapped() {
+/// memory on first use. Rate-limited to at most once per second unless `force` is set.
+fn trim_cold_uploaded_mapped(force: bool) -> usize {
     const SWEEP_EVERY_MS: u64 = 1_000;
     const IDLE_FRAMES: u64 = 4;
     if !upload_mapped() || !bufobj_evict() || UPLOAD_MAPPED[0].load(Ordering::Relaxed) == 0 {
-        return;
+        return 0;
     }
-    let Some(f) = crate::cardmem::figures() else {
-        return;
-    };
-    let target = f.target();
-    if f.used + f.reserve() < target {
-        return;
+    let figures = crate::cardmem::figures();
+    if !force {
+        let Some(f) = figures else {
+            return 0;
+        };
+        let target = f.target();
+        if f.used + f.reserve() < target {
+            return 0;
+        }
     }
     let now_ms = crate::host::now_ms();
-    let prev = BUFOBJ_SWEEP_AT.load(Ordering::Relaxed);
-    if now_ms.saturating_sub(prev) < SWEEP_EVERY_MS
-        || BUFOBJ_SWEEP_AT.compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_err()
-    {
-        return;
+    if force {
+        BUFOBJ_SWEEP_AT.store(now_ms, Ordering::Relaxed);
+    } else {
+        let prev = BUFOBJ_SWEEP_AT.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) < SWEEP_EVERY_MS
+            || BUFOBJ_SWEEP_AT.compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_err()
+        {
+            return 0;
+        }
     }
-    let limit_ms = if f.used >= f.budget { 5_000 } else { 15_000 };
+    let limit_ms = if force || figures.is_some_and(|f| f.used >= f.budget) { 5_000 } else { 15_000 };
     // First pass under the read lock (zero contention with recording threads).
     let candidates: Vec<(u64, usize)> = {
         let map = buffers();
@@ -1980,7 +2030,7 @@ fn trim_cold_uploaded_mapped() {
             .collect()
     };
     if candidates.is_empty() {
-        return;
+        return 0;
     }
     // Second pass under the write lock (increments `OPENED`); re-verify every invariant.
     let mut evicted: Vec<Arc<Shadow>> = Vec::with_capacity(candidates.len());
@@ -2010,11 +2060,13 @@ fn trim_cold_uploaded_mapped() {
     for (start, end) in changed_ranges {
         crate::descriptor::stage::changed(start, end);
     }
+    let count = evicted.len();
     for shadow in evicted {
         BUFOBJ_EVICTED[0].fetch_add(1, Ordering::Relaxed);
         BUFOBJ_EVICTED[1].fetch_add(shadow.written_counted, Ordering::Relaxed);
         crate::host::retire_release(shadow.len as usize, shadow);
     }
+    count
 }
 
 /// Of windows outside buffers, each given as its copy (the `Arc`'s
@@ -2439,7 +2491,7 @@ impl Shadow {
         // A taken buffer that is no readback object: in card memory the CPU
         // maps where asked (`CLANCY_BUFOBJ_MAPPED`, [`upload_mapped_for`]).
         let mapped = if taken && crate::copyback::readbacks::of(start as usize, len as usize).is_none() {
-            upload_mapped_for(size)
+            upload_mapped_for(size, true)
         } else {
             None
         };
@@ -2683,7 +2735,7 @@ impl Shadow {
         let spill = bufobj_l0_spill();
         let card_state = crate::cardmem::figures().map(|f| (f.used, f.target()));
         let mapped = if uploaded_vram_allowed(spill, card_state) {
-            upload_mapped_for(size)
+            upload_mapped_for(size, false)
         } else {
             None
         };
@@ -6143,5 +6195,22 @@ mod retire_tests {
         // Without L0 spill: always allowed (no L0 fallback).
         assert!(uploaded_vram_allowed(false, Some((6400 * MB, 6080 * MB))));
         assert!(uploaded_vram_allowed(true, None));
+    }
+
+    #[test]
+    fn owned_mapped_cap_preserves_full_rebar_for_taken_buffers() {
+        use std::sync::atomic::AtomicU64;
+        use super::{owned_mapped_limit, upload_mapped_reserve_in};
+        const MB: u64 = 1 << 20;
+        let total = 128 * MB;
+        let owned_cap = owned_mapped_limit(total, true);
+        assert_eq!(owned_cap, total);
+        assert_eq!(owned_mapped_limit(total, false), total);
+
+        let owned_alive = AtomicU64::new(0);
+        let total_alive = AtomicU64::new(0);
+        assert!(upload_mapped_reserve_in(&owned_alive, 128 * MB, owned_cap));
+        assert!(upload_mapped_reserve_in(&total_alive, 128 * MB, total));
+        assert!(!upload_mapped_reserve_in(&total_alive, 1 * MB, total));
     }
 }

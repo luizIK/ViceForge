@@ -617,6 +617,32 @@ fn evict_on() -> bool {
     *ON
 }
 
+/// Evicts any idle spare alias-pool heaps (`let_go.free(oldest)`) immediately
+/// when VRAM passes Windows' DXGI budget (`cardmem::trim_spill`). Active or
+/// still-referenced spares stay untouched. Returns the number of heaps queued
+/// for eviction.
+pub(crate) fn trim_spares() -> usize {
+    if !evict_on() {
+        return 0;
+    }
+    // Declared before `state()` lock so `Evicting::drop` retires outside the lock.
+    let mut evicting = Evicting(Vec::new());
+    let mut g = state();
+    let Some(s) = g.as_mut() else { return 0 };
+    if s.spares.is_empty() {
+        return 0;
+    }
+    if !TO_INIT.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        return 0;
+    }
+    let oldest = crate::descriptor::stage::list_watermark().1;
+    let (mut free, busy): (Vec<_>, Vec<_>) =
+        std::mem::take(&mut s.spares).into_iter().partition(|(_, let_go)| let_go.free(oldest));
+    s.spares = busy;
+    evicting.take(&mut free, oldest);
+    evicting.0.len()
+}
+
 /// Heaps let go of to be evicted ([`evict_on`]), sent to the retired queue when this is
 /// dropped: after the pool's lock (declared before it), as the queue's own locks are never
 /// taken under it.

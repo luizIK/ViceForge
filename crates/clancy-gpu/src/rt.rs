@@ -129,6 +129,12 @@ const POOL_MB: u64 = 512;
 /// ([`Runs`]), so what is in use lies low, and a chunk of several tiles is mapped in one go.
 const POOL_CHUNK: u64 = 1 << 20;
 
+/// Dedicated small VRAM pool (`< 10 MiB`) for top-level instance arrays (`array: true`),
+/// backed by `Class::Structures` (`Kind::CardTiles` VRAM) instead of `Class::Positions`
+/// (`Kind::L0Tiles`) so RT shaders avoid one of two dependent PCIe reads per ray hit.
+const ARRAYS_POOL_BYTES: u64 = 8 << 20;
+const ARRAYS_CHUNK: u64 = 512 << 10;
+
 /// A chunk of a block of the title's structure memory where it is a reserved buffer: one tile
 /// (where the title's allocators put a structure in a block was not read).
 const BLOCK_CHUNK: u64 = 64 << 10;
@@ -174,18 +180,31 @@ struct Ready {
     copies: Copies,
 }
 
-/// The positions' pool and passes.
+/// The positions' pool, dedicated VRAM instance-arrays pool, and passes.
 struct Copies {
-    /// The pool, held for the process's life (the passes and binds use `gpu`): a reserved
-    /// buffer mapped where its ranges lie ([`Range`]), or one made whole.
+    /// The triangle-positions pool, held for the process's life (the passes and binds use `gpu`):
+    /// a reserved buffer mapped where its ranges lie ([`Range`], `Class::Positions`), or one made whole.
     _pool: ID3D12Resource,
     gpu: u64,
+    /// Dedicated small VRAM pool (`< 10 MiB`, `Class::Structures` / `CardTiles`) for top-level
+    /// instance arrays (`Range { array: true }`) so per-hit instance lookups stay in VRAM even
+    /// when `CLANCY_RT_POSITIONS_L0` puts triangle positions in system RAM.
+    arrays_pool: ID3D12Resource,
+    arrays_gpu: u64,
     /// Our pass that writes a bottom level's copy ([`TRIANGLES`]).
     triangles: Pass,
-    /// Our pass that copies a range of the pool to another ([`COPY`]).
+    /// Our pass that copies a range of a pool to another ([`COPY`]).
     copy: Pass,
     /// [`INSTANCES`], which also writes the instance array.
     instances: Pass,
+}
+
+impl Copies {
+    /// The backing resource and base GPU VA for a `Range` (`array: true` -> VRAM instance-arrays
+    /// pool; `array: false` -> triangle-positions pool).
+    fn range_pool(&self, array: bool) -> (&ID3D12Resource, u64) {
+        if array { (&self.arrays_pool, self.arrays_gpu) } else { (&self._pool, self.gpu) }
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded; `counts_data` is a persistent mapping only read.
@@ -392,8 +411,25 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     crate::host::name(&pool, || "host ray tracing: the positions' pool".into());
     // SAFETY: a live buffer.
     let gpu = unsafe { pool.GetGPUVirtualAddress() };
+    const WHAT_ARRAYS: &str = "ray tracing instance arrays' pool";
+    let arrays_sparse =
+        Sparse::new(ARRAYS_POOL_BYTES, ARRAYS_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Structures);
+    let arrays_pool = match &arrays_sparse {
+        Some(s) => {
+            crate::host::note_buffer(WHAT_ARRAYS, s.resource(), ARRAYS_POOL_BYTES);
+            s.resource().clone()
+        }
+        None => {
+            crate::sparse::whole(Class::Structures);
+            buffer(ARRAYS_POOL_BYTES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, WHAT_ARRAYS)?
+        }
+    };
+    crate::host::name(&arrays_pool, || "host ray tracing: the instance arrays' pool".into());
+    // SAFETY: a live buffer.
+    let arrays_gpu = unsafe { arrays_pool.GetGPUVirtualAddress() };
     *ranges() = Some(Pool::new(size, sparse));
-    Some(Copies { _pool: pool, gpu, triangles, copy, instances })
+    *arrays_ranges() = Some(Pool::new(ARRAYS_POOL_BYTES, arrays_sparse));
+    Some(Copies { _pool: pool, gpu, arrays_pool, arrays_gpu, triangles, copy, instances })
 }
 
 /// The first dwords of the counts buffer: the sites' counters, the instance misses, then the
@@ -441,7 +477,7 @@ pub(crate) struct Range {
 
 impl Drop for Range {
     fn drop(&mut self) {
-        if let Some(p) = ranges().as_mut() {
+        if let Some(p) = pool_for(self.array).as_mut() {
             p.give(self);
         }
     }
@@ -548,11 +584,22 @@ impl Pool {
 }
 
 static POOL: Mutex<Option<Pool>> = Mutex::new(None);
+/// Dedicated VRAM pool for top-level instance arrays (`Range { array: true }`).
+static ARRAYS_POOL: Mutex<Option<Pool>> = Mutex::new(None);
 
-/// The pool's ranges (taken inside [`map`]'s lock where both are held, never the reverse; the
-/// reserved pool's lock, `crate::sparse`, is taken after this one, never before).
+/// The positions pool's ranges (taken inside [`map`]'s lock where both are held, never the
+/// reverse; the reserved pool's lock, `crate::sparse`, is taken after this one, never before).
 fn ranges() -> std::sync::MutexGuard<'static, Option<Pool>> {
     POOL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The dedicated VRAM instance-arrays pool's ranges (same lock order as [`ranges`]).
+fn arrays_ranges() -> std::sync::MutexGuard<'static, Option<Pool>> {
+    ARRAYS_POOL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn pool_for(array: bool) -> std::sync::MutexGuard<'static, Option<Pool>> {
+    if array { arrays_ranges() } else { ranges() }
 }
 
 /// A range of `len` bytes (on 16), or `None` when the pool has no room. In a reserved pool the
@@ -561,7 +608,7 @@ fn ranges() -> std::sync::MutexGuard<'static, Option<Pool>> {
 fn allocate(len: u64, triangles: u64, array: bool) -> Option<Arc<Range>> {
     let len = len.max(16).next_multiple_of(16);
     let (taken, sparse) = {
-        let mut p = ranges();
+        let mut p = pool_for(array);
         let p = p.as_mut()?;
         (p.take(len, triangles, array), p.sparse.clone())
     };
@@ -1531,7 +1578,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         return Err(Dropped::Held);
     }
     list.note_rt_read();
-    let pool = ready.copies.gpu;
+    let arrays_pool = ready.copies.arrays_gpu;
     if let Some(title) = title
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
     {
@@ -1546,9 +1593,9 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         let array = match &s.range {
             Some(r) => {
                 list.hold(Box::new(r.clone()));
-                pool + r.at
+                arrays_pool + r.at
             }
-            None => pool,
+            None => arrays_pool,
         };
         count(hash, P_BOUND_HOST);
         return Ok((s.gpu, array));
@@ -1568,7 +1615,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     }
     list.keep(&ready.empty);
     count(hash, P_BOUND_EMPTY);
-    Ok((ready.empty_gpu, pool))
+    Ok((ready.empty_gpu, arrays_pool))
 }
 
 /// Why a ray-tracing dispatch is dropped ([`structure`], [`heap_structures`],
@@ -1965,7 +2012,55 @@ const COMPACT_MOST_BYTES: u64 = 8 << 20;
 /// temporary slabs from pushing 8 GB cards over Windows' DXGI budget during scene loads.
 const COMPACT_MOST_PRESSURE: usize = 96;
 const COMPACT_MOST_BYTES_PRESSURE: u64 = 24 << 20;
-const RT_COMPACT_PRESSURE_BYTES: u64 = 384 << 20;
+const RT_COMPACT_PRESSURE_BYTES: u64 = 320 << 20;
+/// Suppress the pressure compaction boost ONLY while `RETIRED_LISTS` already
+/// holds at least 64 MiB of backed-up RT slab bytes (never on zero-byte
+/// `RtStructure` object counts, which choked startup compaction to 938 MB RT).
+const RT_HELD_PENDING_BYTES: u64 = 64 << 20;
+
+fn rt_held_blocks_boost(_pending_count: u64, pending_bytes: u64) -> bool {
+    pending_bytes >= RT_HELD_PENDING_BYTES
+}
+
+#[derive(Default)]
+struct FrameCompactBudget {
+    frame: u64,
+    count: usize,
+    bytes: u64,
+}
+
+impl FrameCompactBudget {
+    /// Remaining `(count, bytes)` available for `frame` under `(max_count, max_bytes)`.
+    fn remaining(&mut self, frame: u64, max_count: usize, max_bytes: u64) -> (usize, u64) {
+        if frame == 0 {
+            return (max_count, max_bytes);
+        }
+        if self.frame != frame {
+            self.frame = frame;
+            self.count = 0;
+            self.bytes = 0;
+        }
+        let rem_count = max_count.saturating_sub(self.count);
+        let rem_bytes = max_bytes.saturating_sub(self.bytes);
+        (rem_count, rem_bytes)
+    }
+
+    fn record(&mut self, frame: u64, count: usize, bytes: u64) {
+        if frame == 0 {
+            return;
+        }
+        if self.frame != frame {
+            self.frame = frame;
+            self.count = 0;
+            self.bytes = 0;
+        }
+        self.count = self.count.saturating_add(count);
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+}
+
+static COMPACT_FRAME: Mutex<FrameCompactBudget> =
+    Mutex::new(FrameCompactBudget { frame: 0, count: 0, bytes: 0 });
 
 fn parse_compact_most(env: Option<&str>, small_card: bool) -> usize {
     if let Some(n) = env.and_then(|v| v.trim().parse::<usize>().ok()) {
@@ -1991,11 +2086,12 @@ fn compact_most() -> usize {
     })
 }
 
-/// Adaptive per-TLAS compaction cap: smooth `(base_most, 8 MiB)` while VRAM and the RT pool
-/// are calm; boosted to `(max(base_most, 96), 24 MiB)` when RT VRAM exceeds 384 MiB or the
-/// card is past its target so temporary uncompacted slabs drain before WDDM eviction.
-fn compact_budget(base_most: usize, rt_bytes: u64, card_over: bool) -> (usize, u64) {
-    if card_over || rt_bytes >= RT_COMPACT_PRESSURE_BYTES {
+/// Adaptive per-frame compaction cap: smooth `(base_most, 8 MiB)` while VRAM and the RT pool
+/// are calm (or while `RETIRED_LISTS` already holds pending RT slabs so compaction does not
+/// double-stack uncompacted + compacted slabs); boosted to `(max(base_most, 96), 24 MiB)`
+/// when RT VRAM exceeds 384 MiB or the card is past its target and retirements are flowing.
+fn compact_budget(base_most: usize, rt_bytes: u64, card_over: bool, rt_held_pending: bool) -> (usize, u64) {
+    if !rt_held_pending && (card_over || rt_bytes >= RT_COMPACT_PRESSURE_BYTES) {
         (base_most.max(COMPACT_MOST_PRESSURE), COMPACT_MOST_BYTES_PRESSURE)
     } else {
         (base_most, COMPACT_MOST_BYTES)
@@ -2164,7 +2260,25 @@ fn compact_prebuilt(l: &crate::host::HostList) {
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return };
     let rt_bytes = crate::hostmem::pool_bytes(crate::hostmem::Pool::RayTracing, crate::hostmem::Place::Card);
     let card_over = crate::cardmem::figures().is_some_and(|f| f.used > f.target());
-    let (max_count, max_bytes) = compact_budget(compact_most(), rt_bytes, card_over);
+    let (rt_held_n, rt_held_bytes) = crate::host::held_rt_pending();
+    let rt_held_pending = rt_held_blocks_boost(rt_held_n, rt_held_bytes);
+    let under_pressure = !rt_held_pending && (card_over || rt_bytes >= RT_COMPACT_PRESSURE_BYTES);
+    let (frame_count, frame_bytes) = compact_budget(compact_most(), rt_bytes, card_over, rt_held_pending);
+    let frame = crate::frame::current();
+    // Apply per-frame compaction cap during calm play to prevent compaction
+    // churn, but allow full per-TLAS boosted compaction when RT VRAM >= 320 MiB
+    // or card VRAM is over target so uncompacted BLASes drain before WDDM spill.
+    let (max_count, max_bytes) = if under_pressure {
+        (frame_count, frame_bytes)
+    } else {
+        COMPACT_FRAME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remaining(frame, frame_count, frame_bytes)
+    };
+    if max_count == 0 || (!under_pressure && frame != 0 && max_bytes == 0) {
+        return;
+    }
     let wanted: Vec<(u64, u64)> = {
         let guard = map_read();
         pick_compactions(
@@ -2179,13 +2293,19 @@ fn compact_prebuilt(l: &crate::host::HostList) {
     if wanted.is_empty() {
         return;
     }
-    let copies: Vec<(u64, u64, ID3D12Resource, ID3D12Resource)> = start_compactions(l, wanted)
+    let started = start_compactions(l, wanted);
+    if started.is_empty() {
+        return;
+    }
+    let started_bytes: u64 = started.iter().map(|c| c.size).sum();
+    COMPACT_FRAME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record(frame, started.len(), started_bytes);
+    let copies: Vec<(u64, u64, ID3D12Resource, ID3D12Resource)> = started
         .iter()
         .map(|c| (c.new.gpu, c.old.gpu, c.old.resource.clone(), c.new.resource.clone()))
         .collect();
-    if copies.is_empty() {
-        return;
-    }
     let mut before: Vec<ID3D12Resource> = Vec::new();
     for (_, _, from, to) in &copies {
         for r in [from, to] {
@@ -2264,11 +2384,40 @@ fn prebuilt_compaction_picker_enforces_count_and_byte_caps() {
     let small = vec![(1, 256), (2, 256), (3, 256)];
     assert_eq!(pick_compactions(small, 2, 8 << 20), vec![(1, 256), (2, 256)]);
 
-    // Calm VRAM and RT pool keep smooth 32 / 8 MiB pacing; pressure boosts to 96 / 24 MiB.
-    assert_eq!(compact_budget(32, 250 << 20, false), (32, COMPACT_MOST_BYTES));
-    assert_eq!(compact_budget(32, RT_COMPACT_PRESSURE_BYTES, false), (COMPACT_MOST_PRESSURE, COMPACT_MOST_BYTES_PRESSURE));
-    assert_eq!(compact_budget(32, 100 << 20, true), (COMPACT_MOST_PRESSURE, COMPACT_MOST_BYTES_PRESSURE));
-    assert_eq!(compact_budget(128, 100 << 20, true), (128, COMPACT_MOST_BYTES_PRESSURE));
+    // Calm VRAM and RT pool keep smooth 32 / 8 MiB pacing; pressure boosts to 96 / 24 MiB
+    // only when RETIRED_LISTS is not already holding pending RT retirements.
+    assert_eq!(compact_budget(32, 250 << 20, false, false), (32, COMPACT_MOST_BYTES));
+    assert_eq!(
+        compact_budget(32, RT_COMPACT_PRESSURE_BYTES, false, false),
+        (COMPACT_MOST_PRESSURE, COMPACT_MOST_BYTES_PRESSURE)
+    );
+    assert_eq!(
+        compact_budget(32, 100 << 20, true, false),
+        (COMPACT_MOST_PRESSURE, COMPACT_MOST_BYTES_PRESSURE)
+    );
+    assert_eq!(compact_budget(128, 100 << 20, true, false), (128, COMPACT_MOST_BYTES_PRESSURE));
+    assert_eq!(compact_budget(32, RT_COMPACT_PRESSURE_BYTES, true, true), (32, COMPACT_MOST_BYTES));
+    assert!(!rt_held_blocks_boost(0, 0));
+    assert!(!rt_held_blocks_boost(100, 0));
+    assert!(rt_held_blocks_boost(1, RT_HELD_PENDING_BYTES));
+
+    // Per-frame compaction budget caps cumulative work across multiple TLAS builds in one frame.
+    let mut fb = FrameCompactBudget::default();
+    assert_eq!(fb.remaining(10, 32, 8 << 20), (32, 8 << 20));
+    fb.record(10, 20, 5 << 20);
+    assert_eq!(fb.remaining(10, 32, 8 << 20), (12, 3 << 20));
+    fb.record(10, 12, 3 << 20);
+    assert_eq!(fb.remaining(10, 32, 8 << 20), (0, 0));
+    // Next frame resets cleanly.
+    assert_eq!(fb.remaining(11, 32, 8 << 20), (32, 8 << 20));
+
+    // Small-VRAM default slab size is 1 MiB (env override still respected).
+    assert_eq!(parse_rt_slab_bytes(None, true), 1 << 20);
+    assert_eq!(parse_rt_slab_bytes(None, false), 4 << 20);
+    assert_eq!(parse_rt_slab_bytes(Some("2"), true), 2 << 20);
+    assert_eq!(merge_drop_stamp(None, 50), Some(50));
+    assert_eq!(merge_drop_stamp(Some(50), 40), Some(50));
+    assert_eq!(merge_drop_stamp(Some(50), 65), Some(65));
 }
 
 /// A dispatch of program `hash` dropped by [`skip_unbuilt`]: said once a program.
@@ -2288,11 +2437,13 @@ fn said_skipped(hash: &str, why: &str) {
 // ---- the prebuilt structures' buffers ----
 
 /// Default slab size on >= 10 GiB cards (4 MiB) and <= 8 GiB cards (1 MiB).
-/// 1 MiB slabs on 8 GB cards halve internal fragmentation so slabs empty and
-/// return committed VRAM sooner when streamed drawables unload or compact
-/// (`CLANCY_RT_SLAB_MB` 1..=8 overrides).
+/// 1 MiB slabs on 8 GB cards minimize startup and fragmentation VRAM while
+/// `SLAB_RECYCLED` avoids `CreateCommittedResource` churn (`CLANCY_RT_SLAB_MB` 1..=8).
 const SLAB_DEFAULT: u64 = 4 << 20;
 const SLAB_SMALL: u64 = 1 << 20;
+/// Maximum number of fully retired standard-size temporary uncompacted slabs
+/// kept in [`SLAB_RECYCLED`] for instant reuse without kernel allocation calls.
+const SLAB_RECYCLE_CAP: usize = 4;
 
 fn parse_rt_slab_bytes(env: Option<&str>, small_card: bool) -> u64 {
     env.and_then(|v| v.trim().parse::<u64>().ok())
@@ -2319,6 +2470,69 @@ struct Slab {
     free: Runs,
     /// Bytes leased.
     used: u64,
+    /// Highest live-list watermark stamp observed across every `Lease::drop`
+    /// from this slab (`Some(s)`). Allows `retire_rt_prebuilt_stamped` to skip
+    /// the redundant second `RETIRED_LISTS` wait ONLY when all leases in the
+    /// slab already cleared `list_watermark().1` (preserving the RDNA2 guard
+    /// for direct `rt::released` / `Compaction::land` drops).
+    last_drop_stamp: Option<u64>,
+}
+
+fn merge_drop_stamp(cur: Option<u64>, next: u64) -> Option<u64> {
+    Some(cur.map_or(next, |c| c.max(next)))
+}
+
+/// Retired standard-size temporary uncompacted slabs ready for zero-syscall
+/// reuse by `Lease::take_in(..., false)`. Only populated from [`RecycledSlab::drop`]
+/// AFTER all live lists and in-flight GPU submissions have finished.
+struct SlabRecycleCache(Vec<(u64, ID3D12Resource)>);
+// SAFETY: `ID3D12Resource` is free-threaded.
+unsafe impl Send for SlabRecycleCache {}
+
+static SLAB_RECYCLED: Mutex<SlabRecycleCache> = Mutex::new(SlabRecycleCache(Vec::new()));
+
+/// Wrapper retired via `retire_rt_prebuilt_stamped` for standard-size uncompacted
+/// slabs: once GPU & live-list retirement completes, stashes the buffer in
+/// [`SLAB_RECYCLED`] if VRAM is under DXGI budget and the cache has room, else
+/// releases VRAM immediately.
+struct RecycledSlab(Option<(u64, ID3D12Resource)>);
+// SAFETY: `ID3D12Resource` is free-threaded.
+unsafe impl Send for RecycledSlab {}
+
+impl Drop for RecycledSlab {
+    fn drop(&mut self) {
+        let Some((len, resource)) = self.0.take() else { return };
+        let over_budget = crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used >= f.budget);
+        if over_budget {
+            drop(resource);
+            return;
+        }
+        let mut cache = SLAB_RECYCLED.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.0.len() < SLAB_RECYCLE_CAP {
+            cache.0.push((len, resource));
+        } else {
+            drop(cache);
+            drop(resource);
+        }
+    }
+}
+
+/// Drops any cached idle temporary RT slabs immediately (called by
+/// `cardmem::trim_spill` when VRAM passes Windows' DXGI budget).
+pub(crate) fn trim_slab_cache() -> usize {
+    let drained = {
+        let mut cache = SLAB_RECYCLED.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut cache.0)
+    };
+    let n = drained.len();
+    drop(drained);
+    n
+}
+
+fn take_recycled_slab(len: u64) -> Option<ID3D12Resource> {
+    let mut cache = SLAB_RECYCLED.lock().unwrap_or_else(|e| e.into_inner());
+    let idx = cache.0.iter().position(|(l, _)| *l == len)?;
+    Some(cache.0.swap_remove(idx).1)
 }
 
 /// The slabs by the order they were made in, which is the order a range is looked for in: the
@@ -2402,14 +2616,22 @@ impl Lease {
         }
         let whole = if len > slab_own { len } else { slab_bytes };
         let label = if compacted { "ray tracing compacted prebuilt structures" } else { "ray tracing prebuilt structures" };
-        let (resource, _) = structure_buffer(whole, label, false)?;
-        crate::host::name(&resource, || {
-            if compacted {
-                "host ray tracing: compacted prebuilt structures".into()
-            } else {
-                "host ray tracing: prebuilt structures".into()
+        let recycled = (!compacted && whole == slab_bytes).then(|| take_recycled_slab(whole)).flatten();
+        let resource = match recycled {
+            Some(r) => r,
+            None => {
+                let (r, _) = structure_buffer(whole, label, false)?;
+                crate::host::name(&r, || {
+                    if compacted {
+                        "host ray tracing: compacted prebuilt structures".into()
+                    } else {
+                        "host ray tracing: prebuilt structures".into()
+                    }
+                });
+                C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
+                r
             }
-        });
+        };
         // SAFETY: a live buffer.
         let gpu = unsafe { resource.GetGPUVirtualAddress() };
         let mut free = Runs::new(whole);
@@ -2418,16 +2640,19 @@ impl Lease {
         let id = s.next;
         s.next += 1;
         let lease_resource = resource.clone();
-        s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: len });
+        s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: len, last_drop_stamp: None });
         s.leases += 1;
         s.leased += len;
-        C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
         Some(Lease { slab: id, compacted, at, len, resource: lease_resource, gpu: gpu + at })
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        // Read live-list stamp outside `SLABS`/`COMPACT_SLABS` lock so lock
+        // ordering (`ORDER` vs `SLABS`) can never invert.
+        let drop_stamp = crate::host::current_cleared_list_stamp()
+            .unwrap_or_else(|| crate::descriptor::stage::list_watermark().0);
         let emptied = {
             let mut s = slabs(self.compacted);
             s.leases -= 1;
@@ -2436,6 +2661,7 @@ impl Drop for Lease {
                 Some(b) => {
                     b.free.give(self.at, self.len);
                     b.used -= self.len;
+                    b.last_drop_stamp = merge_drop_stamp(b.last_drop_stamp, drop_stamp);
                     if b.used == 0 { s.by_id.remove(&self.slab) } else { None }
                 }
                 None => None,
@@ -2443,9 +2669,20 @@ impl Drop for Lease {
         };
         if let Some(b) = emptied {
             C[C_SLABS_RELEASED].fetch_add(1, Ordering::Relaxed);
-            // With the hold of heaps on, once every list live now has run as well: one
-            // recorded but not submitted yet may trace a top level whose instances are in it.
-            crate::host::retire_as(crate::host::Retiring::RtPrebuilt, b.len, b.resource);
+            // RDNA2-safe stamped retirement: skips the redundant second
+            // `RETIRED_LISTS` hold ONLY when every lease dropped from this slab
+            // has already cleared `list_watermark().1` (e.g. via `Holds` teardown
+            // in `bury`), preserving the full hold for direct `rt::released` /
+            // `Compaction::land` drops.
+            if !self.compacted && b.len == slab_size() {
+                crate::host::retire_rt_prebuilt_stamped(
+                    b.len,
+                    b.last_drop_stamp,
+                    RecycledSlab(Some((b.len, b.resource))),
+                );
+            } else {
+                crate::host::retire_rt_prebuilt_stamped(b.len, b.last_drop_stamp, b.resource);
+            }
         }
     }
 }
@@ -3447,9 +3684,14 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             return;
         };
         let (resource, gpu) = (block, dest);
-        // The copy's positions: the destination's own range again where it holds them, else a
-        // new one.
-        let fits = |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
+        // The copy's positions (or instance array): the destination's own range again where it
+        // holds them in the same pool, else a new one.
+        let fits = |s: &Structure| {
+            s.range
+                .as_ref()
+                .zip(from_range.as_ref())
+                .is_some_and(|(d, f)| d.array == f.array && d.len >= f.len)
+        };
         let range = from_range.as_ref().and_then(|f| {
             let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
             own.or_else(|| allocate(f.len, f.triangles, f.array))
@@ -3465,15 +3707,16 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
         let copy_positions = from_range.is_some() && range.is_some();
+        let copy_pool_buf = from_range.as_ref().filter(|_| copy_positions).map(|f| ready.copies.range_pool(f.array).0);
         let (pre_targets, pre_len) = pre_copy_uav_targets(
             &from_resource,
             &resource,
-            copy_positions.then_some(&ready.copies._pool),
+            copy_pool_buf,
         );
         let pre_barriers = pre_targets.map(uav_barrier_for);
         l.note_rt_write();
         l.noted_barrier();
-        // SAFETY: an open list; both structures (and the process-lifetime positions pool)
+        // SAFETY: an open list; both structures (and the process-lifetime positions/arrays pool)
         // live while the list holds them.
         unsafe {
             l4.ResourceBarrier(&pre_barriers[..pre_len]);
@@ -3481,6 +3724,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         }
         if let (Some(f), Some(r)) = (&from_range, &range) {
             let copies = &ready.copies;
+            let (_, copy_gpu) = copies.range_pool(f.array);
             copies.copy.bind(l);
             let quads = (f.len / 16) as u32;
             let groups = quads.div_ceil(64).clamp(1, MOST_GROUPS);
@@ -3489,17 +3733,17 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             unsafe {
                 let constants = [f.at as u32, r.at as u32, quads, groups * 64];
                 l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
+                l.list.SetComputeRootUnorderedAccessView(1, copy_gpu);
                 l.list.Dispatch(groups, 1, 1);
             }
             l.hold(Box::new([f.clone(), r.clone()]));
             state.host_compute_lost();
             POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
         }
-        // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
+        // SAFETY: an open list; targeted UAV barriers on the written AS (and pool if copied).
         unsafe {
-            if copy_positions {
-                l4.ResourceBarrier(&[uav_barrier_for(&resource), uav_barrier_for(&ready.copies._pool)]);
+            if let Some(pool_buf) = copy_pool_buf {
+                l4.ResourceBarrier(&[uav_barrier_for(&resource), uav_barrier_for(pool_buf)]);
             } else {
                 l4.ResourceBarrier(&[uav_barrier_for(&resource)]);
             }
@@ -4536,7 +4780,7 @@ fn record_jobs(
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
         count_instances(&job.described, table, offsets);
-        let array_gpu = ready.copies.gpu + array.at;
+        let array_gpu = ready.copies.arrays_gpu + array.at;
         // SAFETY: an open list, live buffers.
         unsafe {
             let constants = [job.count, (table.len() / 2) as u32, bias, 0];
@@ -4553,7 +4797,7 @@ fn record_jobs(
             // The array may be written again in place: after any dispatch on this list that
             // read it. The first of our passes waits for the title's writes as well.
             if after_title_writes {
-                l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
+                l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies.arrays_pool)]);
             } else {
                 l.list.ResourceBarrier(&[uav_barrier()]);
                 after_title_writes = true;
@@ -4569,7 +4813,7 @@ fn record_jobs(
     if !written.is_empty() {
         let mut barriers = Vec::with_capacity(written.len() + 2);
         barriers.push(uav_barrier_for(&ready.counts));
-        barriers.push(uav_barrier_for(&ready.copies._pool));
+        barriers.push(uav_barrier_for(&ready.copies.arrays_pool));
         barriers.extend(written.iter().map(|w| {
             transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
         }));
@@ -6625,12 +6869,13 @@ fn positions_report(frames: f64, delta: &[u32]) {
     let x: Vec<u64> = POS.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
     let per = |i: usize| x[i] as f64 / frames;
     let mb = |b: u64| b as f64 / (1 << 20) as f64;
-    let Some((size, used, most, copies, copy_bytes, triangles, arrays, array_bytes)) = ranges()
+    let Some((size, used, most, copies, copy_bytes, triangles)) = ranges()
         .as_ref()
-        .map(|p| (p.size, p.used, p.most, p.copies, p.copy_bytes, p.triangles, p.arrays, p.array_bytes))
+        .map(|p| (p.size, p.used, p.most, p.copies, p.copy_bytes, p.triangles))
     else {
         return;
     };
+    let (arrays, array_bytes) = arrays_ranges().as_ref().map_or((0, 0), |p| (p.arrays, p.array_bytes));
     let d = |i: u32| delta.get((POSITION_COUNTS_AT + i) as usize).copied().unwrap_or(0);
     let blocks: Vec<String> = ["site 1", "sites 2 and 5", "site 3", "sites 4 and 6"]
         .iter()

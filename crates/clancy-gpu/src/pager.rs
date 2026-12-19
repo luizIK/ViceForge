@@ -2202,6 +2202,9 @@ static ELASTIC_CALM_FRAMES: AtomicU64 = AtomicU64::new(0);
 /// Consecutive frames with comfortable VRAM headroom (`>= ELASTIC_RECOVER_MARGIN`
 /// under `target`) while `ELASTIC_NOW < ELASTIC_BASE` (asymmetric hysteresis).
 static ELASTIC_HEADROOM_FRAMES: AtomicU64 = AtomicU64::new(0);
+/// Consecutive frames of severe streaming starvation (`> ELASTIC_STARVE_RECOVER_REFUSALS`
+/// per frame) while `ELASTIC_NOW < ELASTIC_BASE` and `card < card_budget`.
+static ELASTIC_STARVE_FRAMES: AtomicU64 = AtomicU64::new(0);
 const ELASTIC_STEP: u64 = 32 << 20;
 const ELASTIC_CALM: u64 = 300;
 /// Asymmetric hysteresis for recovering back up toward [`ELASTIC_BASE`] after
@@ -2214,6 +2217,13 @@ const ELASTIC_RECOVER_STEP_CADENCE: u64 = 15;
 /// streaming refusals in a single frame (~350-450k/min at 23-30 FPS), pause
 /// downward ratcheting so streamed textures never collapse into missing LODs.
 const ELASTIC_STARVE_REFUSALS: u64 = 256;
+/// Severe starvation recovery escape: if the pool was ratcheted down toward
+/// `floor` (`1856 MiB`) and suffers `> 1000` refusals/frame sustained for
+/// `ELASTIC_STARVE_RECOVER_FRAMES` while VRAM stays strictly below Windows'
+/// DXGI `budget`, step back up toward `base` without waiting for `128 MiB`
+/// below `target`.
+const ELASTIC_STARVE_RECOVER_REFUSALS: u64 = 1_000;
+const ELASTIC_STARVE_RECOVER_FRAMES: u64 = 30;
 
 /// Whether the elastic budget can rise a step: under `most`, with the card's
 /// use a step under its target.
@@ -2257,7 +2267,7 @@ pub(crate) fn elastic_room(used: u64, budget: u64, card: u64, room: u64, target:
 ///   refusal while `elastic_grows`, drops back toward `base` when calm or over
 ///   target).
 #[allow(clippy::too_many_arguments)]
-fn elastic_next_with_floor(
+fn elastic_next_with_starve(
     budget: u64,
     floor: u64,
     base: u64,
@@ -2266,9 +2276,11 @@ fn elastic_next_with_floor(
     refused: u64,
     calm: u64,
     headroom: u64,
+    starve_frames: u64,
     card: u64,
     room: u64,
     target: u64,
+    card_budget: u64,
 ) -> u64 {
     let used_ceil = used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP;
     // Downward ratchet when the card is over its WDDM target: lock in any
@@ -2280,11 +2292,20 @@ fn elastic_next_with_floor(
             return budget.saturating_sub(ELASTIC_STEP).max(lower);
         }
     }
-    // Below `base`: recover gently toward `base` only after sustained
-    // comfortable headroom under `target` (asymmetric hysteresis).
+    // Below `base`: recover gently toward `base` after sustained comfortable
+    // headroom under `target` (asymmetric hysteresis), OR escape an 1856 MiB
+    // floor starvation trap (`> 1000` refusals/frame) while strictly under
+    // Windows' DXGI `card_budget`.
     if budget < base {
         let has_headroom = card.saturating_sub(room).saturating_add(ELASTIC_RECOVER_MARGIN) <= target;
         if has_headroom && headroom >= ELASTIC_RECOVER_FRAMES {
+            return (budget + ELASTIC_STEP).min(base);
+        }
+        let under_dxgi_budget = card_budget == 0 || card < card_budget;
+        if refused > ELASTIC_STARVE_RECOVER_REFUSALS
+            && starve_frames >= ELASTIC_STARVE_RECOVER_FRAMES
+            && under_dxgi_budget
+        {
             return (budget + ELASTIC_STEP).min(base);
         }
         return budget;
@@ -2298,6 +2319,24 @@ fn elastic_next_with_floor(
         return budget.saturating_sub(ELASTIC_STEP).max(lower).min(budget);
     }
     budget
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn elastic_next_with_floor(
+    budget: u64,
+    floor: u64,
+    base: u64,
+    most: u64,
+    used: u64,
+    refused: u64,
+    calm: u64,
+    headroom: u64,
+    card: u64,
+    room: u64,
+    target: u64,
+) -> u64 {
+    elastic_next_with_starve(budget, floor, base, most, used, refused, calm, headroom, 0, card, room, target, 0)
 }
 
 #[cfg(test)]
@@ -2317,13 +2356,13 @@ fn elastic_next(
 }
 
 /// One frame's step of the elastic budget (comment above), with the card's
-/// use, the free space in the texture heaps and the target: the new budget
-/// if it moved.
-pub(crate) fn elastic_tick(card: u64, room: u64, target: u64) -> Option<u64> {
+/// use, the free space in the texture heaps, the target, and Windows' DXGI
+/// `card_budget`: the new budget if it moved.
+pub(crate) fn elastic_tick(card: u64, room: u64, target: u64, card_budget: u64) -> Option<u64> {
     if ELASTIC_BASE.load(Relaxed) == 0 || ARENA[1].load(Relaxed) == 0 {
         return None;
     }
-    elastic_step(REFUSED_FOR_BUDGET.load(Relaxed), card, room, target)
+    elastic_step(REFUSED_FOR_BUDGET.load(Relaxed), card, room, target, card_budget)
 }
 
 /// [`elastic_tick`] with `total` refusals for the budget since the start. The
@@ -2331,7 +2370,7 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64) -> Option<u64> {
 /// title's, which a loan may have raised; the title's then follows it under
 /// its lock as at a hand-out ([`Locked::settle`]): out of the streaming pause
 /// it rests at the new one, a loan over it still repaid as the use falls.
-fn elastic_step(total: u64, card: u64, room: u64, target: u64) -> Option<u64> {
+fn elastic_step(total: u64, card: u64, room: u64, target: u64, card_budget: u64) -> Option<u64> {
     let base = ELASTIC_BASE.load(Relaxed);
     let floor = {
         let f = ELASTIC_FLOOR.load(Relaxed);
@@ -2354,6 +2393,13 @@ fn elastic_step(total: u64, card: u64, room: u64, target: u64) -> Option<u64> {
         ELASTIC_HEADROOM_FRAMES.store(0, Relaxed);
         0
     };
+    let under_dxgi_budget = card_budget == 0 || card < card_budget;
+    let starve_frames = if now < base && refused > ELASTIC_STARVE_RECOVER_REFUSALS && under_dxgi_budget {
+        ELASTIC_STARVE_FRAMES.fetch_add(1, Relaxed) + 1
+    } else {
+        ELASTIC_STARVE_FRAMES.store(0, Relaxed);
+        0
+    };
     let most = ELASTIC_MOST.load(Relaxed);
     let (used, _) = title_use();
     if refused > 0 && now >= most && !ELASTIC_TOP_SAID.swap(true, Relaxed) {
@@ -2365,13 +2411,29 @@ fn elastic_step(total: u64, card: u64, room: u64, target: u64) -> Option<u64> {
             most >> 20
         );
     }
-    let next = elastic_next_with_floor(now, floor, base, most, used, refused, calm, headroom, card, room, target);
+    let next = elastic_next_with_starve(
+        now,
+        floor,
+        base,
+        most,
+        used,
+        refused,
+        calm,
+        headroom,
+        starve_frames,
+        card,
+        room,
+        target,
+        card_budget,
+    );
     if next == now {
         return None;
     }
     if next > now && now < base {
-        // Pace upward recovery smoothly (+32 MiB every 15 frames once sustained headroom holds).
+        // Pace upward recovery smoothly (+32 MiB every 15 frames once sustained headroom or starvation escape holds).
         ELASTIC_HEADROOM_FRAMES.store(ELASTIC_RECOVER_FRAMES.saturating_sub(ELASTIC_RECOVER_STEP_CADENCE), Relaxed);
+        ELASTIC_STARVE_FRAMES
+            .store(ELASTIC_STARVE_RECOVER_FRAMES.saturating_sub(ELASTIC_RECOVER_STEP_CADENCE), Relaxed);
     }
     if next < base && !ELASTIC_FLOOR_SAID.swap(true, Relaxed) {
         tracing::info!(
@@ -3033,6 +3095,65 @@ mod tests {
             elastic_next_with_floor(base - 16 * MB, floor, base, most, 1860 * MB, 0, 0, ELASTIC_RECOVER_FRAMES, target - 192 * MB, 0, target),
             base
         );
+        // Starvation-escape below `base`: >1000 refusals/frame sustained for 30 frames recovers
+        // +32 MiB toward `base` even between `target` and DXGI `budget`, as long as `card < budget`.
+        let dxgi_budget = target + 210 * MB;
+        assert_eq!(
+            elastic_next_with_starve(
+                floor,
+                floor,
+                base,
+                most,
+                1855 * MB,
+                ELASTIC_STARVE_RECOVER_REFUSALS + 1,
+                0,
+                0,
+                ELASTIC_STARVE_RECOVER_FRAMES,
+                target + 100 * MB,
+                0,
+                target,
+                dxgi_budget,
+            ),
+            floor + ELASTIC_STEP
+        );
+        // Never escapes when at/past DXGI `budget` (protects against WDDM spill).
+        assert_eq!(
+            elastic_next_with_starve(
+                floor,
+                floor,
+                base,
+                most,
+                1855 * MB,
+                ELASTIC_STARVE_RECOVER_REFUSALS + 1,
+                0,
+                0,
+                ELASTIC_STARVE_RECOVER_FRAMES,
+                dxgi_budget,
+                0,
+                target,
+                dxgi_budget,
+            ),
+            floor
+        );
+        // Does not escape before sustained frame threshold or at <= 1000 refusals/frame.
+        assert_eq!(
+            elastic_next_with_starve(
+                floor,
+                floor,
+                base,
+                most,
+                1855 * MB,
+                ELASTIC_STARVE_RECOVER_REFUSALS,
+                0,
+                0,
+                ELASTIC_STARVE_RECOVER_FRAMES,
+                target + 100 * MB,
+                0,
+                target,
+                dxgi_budget,
+            ),
+            floor
+        );
     }
 
     #[test]
@@ -3043,7 +3164,7 @@ mod tests {
         ELASTIC_MOST.store(2150 * MIB, Relaxed);
         ELASTIC_NOW.store(2000 * MIB, Relaxed);
         let target = 6080 * MIB;
-        let next = elastic_step(0, target + 256 * MIB, 0, target);
+        let next = elastic_step(0, target + 256 * MIB, 0, target, target + 512 * MIB);
         assert_eq!(next, Some(2000 * MIB - ELASTIC_STEP));
         assert_eq!(ELASTIC_NOW.load(Relaxed), 2000 * MIB - ELASTIC_STEP);
         assert_eq!(T_BUDGET.load(Relaxed), 2000 * MIB - ELASTIC_STEP);
@@ -3565,18 +3686,18 @@ mod tests {
     fn a_settle_keeps_the_elastic_rise() {
         let _serial = elastic_of_statics(3000 * MIB);
         let (card, target) = (6400 * MIB, 6963 * MIB);
-        assert_eq!(elastic_step(100, card, 0, target), Some(3000 * MIB + ELASTIC_STEP));
+        assert_eq!(elastic_step(100, card, 0, target, 0), Some(3000 * MIB + ELASTIC_STEP));
         assert_eq!(T_BUDGET.load(Relaxed), 3000 * MIB + ELASTIC_STEP);
         // A hand-out's settle, out of the pause: the rise stays.
         Locked::take().settle();
         assert_eq!(T_BUDGET.load(Relaxed), 3000 * MIB + ELASTIC_STEP);
         // The next frame's refusals: a step more, kept too.
-        assert_eq!(elastic_step(200, card, 0, target), Some(3000 * MIB + 2 * ELASTIC_STEP));
+        assert_eq!(elastic_step(200, card, 0, target, 0), Some(3000 * MIB + 2 * ELASTIC_STEP));
         Locked::take().settle();
         assert_eq!(T_BUDGET.load(Relaxed), 3000 * MIB + 2 * ELASTIC_STEP);
         assert_eq!(ELASTIC_NOW.load(Relaxed), 3000 * MIB + 2 * ELASTIC_STEP);
         // No refusals in a frame: it stays.
-        assert_eq!(elastic_step(200, card, 0, target), None);
+        assert_eq!(elastic_step(200, card, 0, target, 0), None);
         Locked::take().settle();
         assert_eq!(T_BUDGET.load(Relaxed), 3000 * MIB + 2 * ELASTIC_STEP);
     }
@@ -3594,7 +3715,7 @@ mod tests {
         while let Some(next) = {
             total += 1000;
             T_USED.store(T_BUDGET.load(Relaxed), Relaxed);
-            elastic_step(total, card, 0, target)
+            elastic_step(total, card, 0, target, 0)
         } {
             assert_eq!(next, (budget + ELASTIC_STEP).min(3977 * MIB));
             assert_eq!(T_BUDGET.load(Relaxed), next);
@@ -3620,8 +3741,8 @@ mod tests {
     fn a_loan_is_repaid_down_to_the_elastic_budget_and_no_further() {
         let _serial = elastic_of_statics(3000 * MIB);
         let (card, target) = (6400 * MIB, 6963 * MIB);
-        assert_eq!(elastic_step(100, card, 0, target), Some(3032 * MIB));
-        assert_eq!(elastic_step(200, card, 0, target), Some(3064 * MIB));
+        assert_eq!(elastic_step(100, card, 0, target, 0), Some(3032 * MIB));
+        assert_eq!(elastic_step(200, card, 0, target, 0), Some(3064 * MIB));
         T_USED.store(3064 * MIB, Relaxed);
         // A loan in the pause.
         T_PAUSE.store(STREAMING_PAUSE, Relaxed);
@@ -3636,7 +3757,7 @@ mod tests {
         drop(t);
         // Calm: the elastic budget steps down, and the title's with it.
         ELASTIC_CALM_FRAMES.store(ELASTIC_CALM, Relaxed);
-        assert_eq!(elastic_step(200, card, 0, target), Some(3032 * MIB));
+        assert_eq!(elastic_step(200, card, 0, target, 0), Some(3032 * MIB));
         assert_eq!(T_BUDGET.load(Relaxed), 3032 * MIB);
     }
 

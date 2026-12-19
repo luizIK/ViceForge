@@ -95,8 +95,13 @@ pub(crate) struct Host {
     /// fence, signalled behind each send.
     copy_queue: ID3D12CommandQueue,
     copy_fence: ID3D12Fence,
-    /// The last value signalled on `copy_fence` (sent under the submission
-    /// lock).
+    /// Monotonic counter for every signal placed on `copy_fence` (both
+    /// queue-ordered sends via [`Host::signal_copies`] and copy-only slab
+    /// clears via [`Host::slab_clears_send`]).
+    copy_fence_seq: std::sync::atomic::AtomicU64,
+    /// The highest value signalled on `copy_fence` that host graphics/compute
+    /// queues must wait for ([`Host::behind_copies`]; sent under the
+    /// submission lock).
     copy_sent: std::sync::atomic::AtomicU64,
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
@@ -139,7 +144,16 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
+/// Each entry holds `(submission, cleared_list_stamp, object)`, where
+/// `cleared_list_stamp` is `Some(stamp)` if the object has already cleared its
+/// live-list watermark (`RETIRED_LISTS` or no live lists at retirement).
+static RETIRED: Mutex<Vec<(u64, Option<u64>, Retired)>> = Mutex::new(Vec::new());
+
+/// Copy-queue-only retirements (e.g., `CLANCY_SLAB_REUSE` zero-clears):
+/// `(copy_fence_value, object)` dropped in [`bury`] once
+/// `copy_fence.GetCompletedValue() >= copy_fence_value`, without forcing
+/// graphics/compute queues to wait on `copy_fence`.
+static RETIRED_COPIES: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1236,9 +1250,10 @@ fn retire_at() -> Option<u64> {
 /// What [`retire`] let go while a list made live at or before its stamp
 /// (`crate::descriptor::stage::list_watermark`) had not run yet: such a list
 /// may name it and be submitted later, out of the order of submissions. Moved
-/// to [`RETIRED`] by [`bury`] once no such list is live. With each, the bytes
-/// it was counted at ([`HELD_FOR_LISTS`]).
-static RETIRED_LISTS: Mutex<std::collections::VecDeque<(u64, u64, Retired)>> =
+/// to [`RETIRED`] (or [`RETIRED_RELEASE`] for release-only COM drops) by
+/// [`bury`] once no such list is live. With each, the bytes it was counted at
+/// ([`HELD_FOR_LISTS`]) and its [`Retiring`] kind.
+static RETIRED_LISTS: Mutex<std::collections::VecDeque<(u64, u64, Retiring, Retired)>> =
     Mutex::new(std::collections::VecDeque::new());
 
 /// What [`retire_as`] lets go of, for the hold of heaps
@@ -1276,6 +1291,19 @@ impl Retiring {
     pub(crate) const fn held_by_heaps_hold(self) -> bool {
         !matches!(self, Retiring::Other)
     }
+
+    /// Whether objects of this kind promoted out of [`RETIRED_LISTS`] perform
+    /// only COM `Release()` / `Evict()` (never completion side effects like
+    /// `rt::Landed`, `rt::Remake`, `ownedslab::Cleared`, or `Holds` teardown)
+    /// and can safely drop on `clancy-reaper` via [`RETIRED_RELEASE`].
+    pub(crate) const fn is_release_only(self) -> bool {
+        matches!(self, Retiring::PlacedTexture | Retiring::PlacedHeap | Retiring::RtPrebuilt)
+    }
+
+    /// Whether this kind belongs to ray-tracing structures or prebuilt slabs.
+    pub(crate) const fn is_rt(self) -> bool {
+        matches!(self, Retiring::RtStructure | Retiring::RtPrebuilt)
+    }
 }
 
 /// Whether an object of `kind` waits for every list live now: with the
@@ -1301,6 +1329,30 @@ const HELD_TOTAL_BYTES: usize = 4;
 /// title keeps live holds back every held object let go after it.
 const HELD_WARN_BYTES: u64 = 512 << 20;
 
+/// Ray-tracing objects (`RtStructure` + `RtPrebuilt`) currently waiting in
+/// [`RETIRED_LISTS`]: `[count, bytes]`. Used by `crate::rt` to avoid boosting
+/// compaction throughput while retired RT slabs are still backed up behind a
+/// long-lived command list.
+static HELD_RT_LISTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `(count, bytes)` of RT objects currently waiting in [`RETIRED_LISTS`].
+pub(crate) fn held_rt_pending() -> (u64, u64) {
+    (HELD_RT_LISTS[0].load(Ordering::Relaxed), HELD_RT_LISTS[1].load(Ordering::Relaxed))
+}
+
+thread_local! {
+    /// While [`bury`] drops a [`RETIRED`] object that already cleared its
+    /// live-list watermark (`stamp < oldest`), holds `Some(stamp)` so nested
+    /// `rt::Lease::drop` calls know that lease already cleared `RETIRED_LISTS`.
+    static CLEARED_LIST_STAMP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// If currently inside [`bury`] tearing down an object that already passed its
+/// live-list watermark, returns that cleared stamp.
+pub(crate) fn current_cleared_list_stamp() -> Option<u64> {
+    CLEARED_LIST_STAMP.with(std::cell::Cell::get)
+}
+
 /// [`HELD_FOR_LISTS`]: objects and bytes waiting for live lists now, the
 /// most bytes ever, and objects and bytes that waited since the start.
 pub(crate) fn held_for_lists() -> [u64; 5] {
@@ -1315,37 +1367,48 @@ pub(crate) fn retire<T: 'static>(object: T) {
     retire_as(Retiring::Other, 0, object);
 }
 
+fn push_retired_list(stamp: u64, bytes: u64, kind: Retiring, object: Retired) {
+    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    HELD_FOR_LISTS[HELD_N].fetch_add(1, Ordering::Relaxed);
+    HELD_FOR_LISTS[HELD_TOTAL_N].fetch_add(1, Ordering::Relaxed);
+    if kind.is_rt() {
+        HELD_RT_LISTS[0].fetch_add(1, Ordering::Relaxed);
+        if bytes != 0 {
+            HELD_RT_LISTS[1].fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+    if bytes != 0 {
+        HELD_FOR_LISTS[HELD_TOTAL_BYTES].fetch_add(bytes, Ordering::Relaxed);
+        let now = HELD_FOR_LISTS[HELD_BYTES].fetch_add(bytes, Ordering::Relaxed) + bytes;
+        let before = HELD_FOR_LISTS[HELD_PEAK].fetch_max(now, Ordering::Relaxed);
+        if now > HELD_WARN_BYTES && before <= HELD_WARN_BYTES {
+            tracing::warn!(
+                held_mb = now >> 20,
+                objects = HELD_FOR_LISTS[HELD_N].load(Ordering::Relaxed),
+                "objects let go wait for a list live long ago: card memory held longer \
+                 (CLANCY_RETIRE_HOLD_HEAPS=0 frees them sooner)"
+            );
+        }
+    }
+    let mut lists = RETIRED_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    let ordered_stamp = lists.back().map_or(stamp, |e| e.0.max(stamp));
+    lists.push_back((ordered_stamp, bytes, kind, object));
+}
+
 /// [`retire`] for an object of `kind`, counted at `bytes` while it waits for
 /// live lists: one of the kinds of the hold of heaps
 /// ([`crate::perf_flags::retire_hold_heaps`], on AMD cards by default) waits
 /// for every list live now, as every kind does with `CLANCY_RETIRE_HOLD=1`.
 pub(crate) fn retire_as<T: 'static>(kind: Retiring, bytes: u64, object: T) {
     let heaps = kind.held_by_heaps_hold() && crate::perf_flags::retire_hold_heaps();
+    let mut cleared_stamp = None;
     if waits_for_lists(kind, crate::perf_flags::retire_hold(), heaps) {
         let (stamp, oldest) = crate::descriptor::stage::list_watermark();
         if oldest <= stamp {
-            RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            HELD_FOR_LISTS[HELD_N].fetch_add(1, Ordering::Relaxed);
-            HELD_FOR_LISTS[HELD_TOTAL_N].fetch_add(1, Ordering::Relaxed);
-            if bytes != 0 {
-                HELD_FOR_LISTS[HELD_TOTAL_BYTES].fetch_add(bytes, Ordering::Relaxed);
-                let now = HELD_FOR_LISTS[HELD_BYTES].fetch_add(bytes, Ordering::Relaxed) + bytes;
-                let before = HELD_FOR_LISTS[HELD_PEAK].fetch_max(now, Ordering::Relaxed);
-                if now > HELD_WARN_BYTES && before <= HELD_WARN_BYTES {
-                    tracing::warn!(
-                        held_mb = now >> 20,
-                        objects = HELD_FOR_LISTS[HELD_N].load(Ordering::Relaxed),
-                        "objects let go wait for a list live long ago: card memory held longer \
-                         (CLANCY_RETIRE_HOLD_HEAPS=0 frees them sooner)"
-                    );
-                }
-            }
-            RETIRED_LISTS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push_back((stamp, bytes, Retired(Box::new(object))));
+            push_retired_list(stamp, bytes, kind, Retired(Box::new(object)));
             return;
         }
+        cleared_stamp = Some(stamp);
     }
     let Some(started) = retire_at() else {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
@@ -1356,7 +1419,27 @@ pub(crate) fn retire_as<T: 'static>(kind: Retiring, bytes: u64, object: T) {
     RETIRED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((started, Retired(Box::new(object))));
+        .push((started, cleared_stamp, Retired(Box::new(object))));
+}
+
+/// RDNA2-safe retirement for an emptied `RtPrebuilt` slab (`crate::rt::Lease::drop`):
+/// skips the redundant second [`RETIRED_LISTS`] wait ONLY when `last_drop_stamp`
+/// proves every lease in the slab has already cleared the current live-list
+/// watermark (`last_drop_stamp < oldest`), preserving the RDNA2 page-fault guard
+/// (`perf_flags::retire_hold_heaps`) for direct `rt::released` / `Compaction::land`
+/// drops. When the second wait is skipped, routes straight to `retire_release`
+/// (`clancy-reaper`).
+pub(crate) fn retire_rt_prebuilt_stamped<T: Send + 'static>(bytes: u64, last_drop_stamp: Option<u64>, object: T) {
+    let heaps = crate::perf_flags::retire_hold_heaps();
+    if waits_for_lists(Retiring::RtPrebuilt, crate::perf_flags::retire_hold(), heaps) {
+        let (serial, oldest) = crate::descriptor::stage::list_watermark();
+        let effective = last_drop_stamp.map_or(serial, |s| s.min(serial));
+        if oldest <= effective {
+            push_retired_list(effective, bytes, Retiring::RtPrebuilt, Retired(Box::new(object)));
+            return;
+        }
+    }
+    retire_release(bytes as usize, object);
 }
 
 /// Drops `object` once the submissions running now have finished, at once
@@ -1380,18 +1463,21 @@ pub(crate) fn retire_after_submission<T: 'static>(object: T) {
     RETIRED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((started, Retired(Box::new(object))));
+        .push((started, None, Retired(Box::new(object))));
 }
 
 /// Bounded background reaper for release-only GPU objects (upload buffers,
-/// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free —
-/// never completion side effects such as `rt::Remake`.
+/// shadow Arcs, and release-only `RETIRED_LISTS` COM drops) whose `Drop`
+/// performs only COM `Release()` / `Evict()` / memory free — never completion
+/// side effects such as `rt::Remake`.
 type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
 static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
-/// Approximate upload bytes currently queued in `clancy-reaper`; batches that
-/// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
+/// Approximate bytes currently queued in `clancy-reaper`; large drains are
+/// split into `REAPER_CHUNK_BYTES` sub-batches bounded by `REAPER_BYTE_BUDGET`
+/// so 355-685 MB bursts drain off-thread instead of stalling the submit thread.
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+const REAPER_CHUNK_BYTES: usize = 32 * 1024 * 1024;
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     retire_release_after(retire_at().unwrap_or(0), bytes, object);
@@ -1444,36 +1530,75 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
     .as_ref()
 }
 
+/// Splits `entries` into sub-batches of at most `chunk_bytes` (admitting at
+/// least one entry per sub-batch so oversized single objects still progress).
+fn split_reaper_chunks(entries: Vec<ReleaseEntry>, chunk_bytes: usize) -> Vec<(usize, Vec<ReleaseEntry>)> {
+    let mut chunks = Vec::new();
+    let mut cur = Vec::new();
+    let mut cur_bytes = 0usize;
+    for entry in entries {
+        let b = entry.1;
+        if !cur.is_empty() && cur_bytes.saturating_add(b) > chunk_bytes {
+            chunks.push((cur_bytes, std::mem::take(&mut cur)));
+            cur_bytes = 0;
+        }
+        cur_bytes = cur_bytes.saturating_add(b);
+        cur.push(entry);
+    }
+    if !cur.is_empty() {
+        chunks.push((cur_bytes, cur));
+    }
+    chunks
+}
+
 /// Drops what waited for submissions up to `finished`.
-/// `RETIRED` (which may hold completion actions like `rt::Remake`) is always
-/// dropped synchronously before returning; `RETIRED_RELEASE` (release-only COM
-/// uploads/shadows) is handed to the bounded `clancy-reaper` worker when enabled
-/// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
+/// `RETIRED` (which may hold completion actions like `rt::Remake`, `Landed`,
+/// or `RtStructure` `Holds`) is always dropped synchronously before returning;
+/// pure release-only COM drops promoted from `RETIRED_LISTS` (`PlacedTexture`,
+/// `PlacedHeap`, `RtPrebuilt`) and `RETIRED_RELEASE` are handed to the bounded
+/// `clancy-reaper` worker in `<= 32 MiB` sub-batches.
 fn bury(finished: u64) {
     // What waited for lists that have all run now waits for the submissions
     // running (or the next one).
     // Lock order: `RETIRED_LISTS` (then the staged views' `ORDER`) is let
-    // go before `RETIRED` is taken; no path holds two of the three
-    // `RETIRED*` locks at once.
-    let promoted: Vec<(u64, Retired)> = {
+    // go before `RETIRED` / `RETIRED_RELEASE` / `RETIRED_COPIES` are taken;
+    // no path holds two `RETIRED*` locks at once.
+    let (promoted_sync, promoted_release): (Vec<(u64, Option<u64>, Retired)>, Vec<ReleaseEntry>) = {
         let mut lists = RETIRED_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-        let mut promoted = Vec::new();
+        let mut promoted_sync = Vec::new();
+        let mut promoted_release: Vec<ReleaseEntry> = Vec::new();
         if !lists.is_empty() {
             // Read under the lock of `RETIRED_LISTS`: an entry pushed after
             // this read carries a stamp at or above a list live then.
             let (_, oldest) = crate::descriptor::stage::list_watermark();
             let at = retire_at().unwrap_or(STARTED.load(Ordering::Acquire) + 1);
             let (mut n, mut bytes) = (0u64, 0u64);
+            let (mut rt_n, mut rt_bytes) = (0u64, 0u64);
             while lists.front().is_some_and(|(stamp, ..)| *stamp < oldest) {
-                if let Some((_, b, object)) = lists.pop_front() {
+                if let Some((stamp, b, kind, object)) = lists.pop_front() {
                     n += 1;
                     bytes += b;
-                    promoted.push((at, object));
+                    if kind.is_rt() {
+                        rt_n += 1;
+                        rt_bytes += b;
+                    }
+                    if kind.is_release_only() {
+                        promoted_release.push((at, b as usize, Box::new(object)));
+                    } else {
+                        promoted_sync.push((at, Some(stamp), object));
+                    }
                 }
             }
             if n != 0 {
                 HELD_FOR_LISTS[HELD_N].fetch_sub(n, Ordering::Relaxed);
                 HELD_FOR_LISTS[HELD_BYTES].fetch_sub(bytes, Ordering::Relaxed);
+            }
+            if rt_n != 0 {
+                let _ = HELD_RT_LISTS[0].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(rt_n)));
+                if rt_bytes != 0 {
+                    let _ = HELD_RT_LISTS[1]
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(rt_bytes)));
+                }
             }
             // (A list that stays live holds back everything let go after
             // it: said once.)
@@ -1487,24 +1612,58 @@ fn bury(finished: u64) {
                 });
             }
         }
-        promoted
+        (promoted_sync, promoted_release)
     };
-    if !promoted.is_empty() {
-        RETIRED.lock().unwrap_or_else(|e| e.into_inner()).extend(promoted);
+    if !promoted_sync.is_empty() {
+        RETIRED.lock().unwrap_or_else(|e| e.into_inner()).extend(promoted_sync);
     }
-    let done: Vec<(u64, Retired)> = {
+    if !promoted_release.is_empty() {
+        RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).extend(promoted_release);
+    }
+    let done: Vec<(u64, Option<u64>, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
             Vec::new()
         } else {
             let (done, keep) = std::mem::take(&mut *retired)
                 .into_iter()
-                .partition(|(at, _)| *at <= finished);
+                .partition(|(at, ..)| *at <= finished);
             *retired = keep;
             done
         }
     };
-    drop(done);
+    if !done.is_empty() {
+        struct StampGuard(Option<u64>);
+        impl Drop for StampGuard {
+            fn drop(&mut self) {
+                CLEARED_LIST_STAMP.with(|c| c.set(self.0));
+            }
+        }
+        for (_, cleared_stamp, object) in done {
+            let prev = CLEARED_LIST_STAMP.with(|c| c.replace(cleared_stamp));
+            let _guard = StampGuard(prev);
+            drop(object);
+        }
+    }
+    let copies_done: Vec<(u64, Retired)> = {
+        let mut copies = RETIRED_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+        if copies.is_empty() {
+            Vec::new()
+        } else {
+            let copy_completed = if finished == u64::MAX {
+                u64::MAX
+            } else {
+                // SAFETY: plain query of a live D3D12 fence.
+                host_if_initialized().map_or(0, |h| unsafe { h.copy_fence.GetCompletedValue() })
+            };
+            let (done, keep) = std::mem::take(&mut *copies)
+                .into_iter()
+                .partition(|(fence_val, _)| *fence_val <= copy_completed);
+            *copies = keep;
+            done
+        }
+    };
+    drop(copies_done);
     let release_done: Vec<ReleaseEntry> = {
         let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
@@ -1519,28 +1678,51 @@ fn bury(finished: u64) {
     if release_done.is_empty() {
         return;
     }
-    let batch_bytes = release_done
-        .iter()
-        .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
     if crate::perf_flags::opt_release_held()
-        && batch_bytes <= REAPER_BYTE_BUDGET
         && let Some(tx) = reaper_tx()
     {
-        let prev = REAPER_BYTES.fetch_add(batch_bytes, Ordering::Relaxed);
-        if prev.saturating_add(batch_bytes) <= REAPER_BYTE_BUDGET {
-            if let Err(
-                std::sync::mpsc::TrySendError::Full((bytes, batch))
-                | std::sync::mpsc::TrySendError::Disconnected((bytes, batch)),
-            ) = tx.try_send((batch_bytes, release_done))
-            {
-                if bytes != 0 {
-                    REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+        let drain_all_inline = finished == u64::MAX;
+        let mut requeue: Vec<ReleaseEntry> = Vec::new();
+        for (chunk_bytes, chunk) in split_reaper_chunks(release_done, REAPER_CHUNK_BYTES) {
+            if !requeue.is_empty() {
+                if drain_all_inline {
+                    drop(chunk);
+                } else {
+                    requeue.extend(chunk.into_iter().map(|(_, b, obj)| (0, b, obj)));
                 }
-                drop(batch);
+                continue;
             }
-            return;
+            let prev = REAPER_BYTES.fetch_add(chunk_bytes, Ordering::Relaxed);
+            // Admit when within budget, or when the reaper is idle (`prev == 0`) so a
+            // single >64 MiB resource still drops off-thread rather than stalling submit.
+            if prev.saturating_add(chunk_bytes) <= REAPER_BYTE_BUDGET || prev == 0 {
+                if let Err(
+                    std::sync::mpsc::TrySendError::Full((bytes, batch))
+                    | std::sync::mpsc::TrySendError::Disconnected((bytes, batch)),
+                ) = tx.try_send((chunk_bytes, chunk))
+                {
+                    if bytes != 0 {
+                        REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+                    }
+                    if drain_all_inline {
+                        drop(batch);
+                    } else {
+                        requeue.extend(batch.into_iter().map(|(_, b, obj)| (0, b, obj)));
+                    }
+                }
+            } else {
+                REAPER_BYTES.fetch_sub(chunk_bytes, Ordering::Relaxed);
+                if drain_all_inline {
+                    drop(chunk);
+                } else {
+                    requeue.extend(chunk.into_iter().map(|(_, b, obj)| (0, b, obj)));
+                }
+            }
         }
-        REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
+        if !requeue.is_empty() {
+            RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).extend(requeue);
+        }
+        return;
     }
     drop(release_done);
 }
@@ -1582,8 +1764,9 @@ pub(crate) fn retired_waiting() -> usize {
     // One lock at a time (the order `bury` keeps).
     let retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len();
     let lists = RETIRED_LISTS.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let copies = RETIRED_COPIES.lock().unwrap_or_else(|e| e.into_inner()).len();
     let release = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).len();
-    retired + lists + release
+    retired + lists + copies + release
 }
 
 /// What the layer did to the host's objects lately, newest last (sweeps
@@ -3830,6 +4013,7 @@ fn create() -> windows::core::Result<Host> {
             sends_at: std::sync::atomic::AtomicU64::new(0),
             copy_queue,
             copy_fence,
+            copy_fence_seq: std::sync::atomic::AtomicU64::new(0),
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new([0; 2]),
             tiles_fence,
@@ -9685,22 +9869,67 @@ impl Host {
         keep_small(number, (lease, list), held);
     }
 
-    /// Ahead of submission `number`'s lists, under the submission lock: the
-    /// clears of the owned copies' ranges freed since the last
-    /// (`crate::ownedslab::take_clears`), on the copy queue. The ranges are
-    /// placed again once this submission has finished (its queues run
-    /// behind the copies, [`Host::behind_copies`]); until then nothing
-    /// names them. Counted with the buffer objects' copies.
-    fn slab_clears_send(&self, number: u64) {
+    /// Copy-queue-only zero-clears of freed owned-copy slab ranges
+    /// (`CLANCY_SLAB_REUSE`, `crate::ownedslab::take_clears`), submitted under
+    /// the submission lock AFTER [`Host::signal_copies`]: retired against
+    /// `self.copy_fence` directly (`RETIRED_COPIES`) without updating
+    /// `COPIES_UNSIGNALLED` or `self.copy_sent`, so host graphics/compute
+    /// queues never wait on slab zero-clears while `Cleared::drop` is still
+    /// strictly ordered behind copy-queue completion (zero data race).
+    fn slab_clears_send(&self) {
         let Some((clears, cleared)) = crate::ownedslab::take_clears() else {
             return;
         };
-        let copies: Vec<CopyUp> = clears
-            .into_iter()
-            .map(|(from, to, at, len)| CopyUp { class: CopyClass::Object, to, from, offset: 0, at, len })
-            .collect();
-        self.copy_send(number, &copies);
-        retire((copies, cleared));
+        if clears.is_empty() {
+            drop(cleared);
+            return;
+        }
+        let Some((lease, list)) = self.copy_list() else {
+            fail(format_args!("no list for slab clear copies on the copy queue"));
+        };
+        let mut total_bytes = 0u64;
+        // SAFETY: `list` is open on this thread's copy allocator; every freed
+        // slab range in `clears` is mutually disjoint (none returns to `REUSE`
+        // until `cleared` drops after `clear_fence` completes); `from`/`to` stay
+        // live inside `RETIRED_COPIES` until `copy_fence` reaches `clear_fence`.
+        let clear_fence = unsafe {
+            let sent = crate::submitzones::host(|| -> windows::core::Result<u64> {
+                for (from, to, at, len) in &clears {
+                    list.CopyBufferRegion(to, *at, from, 0, *len);
+                    total_bytes = total_bytes.saturating_add(*len);
+                }
+                list.Close()?;
+                crate::residency::gate(&self.copy_queue);
+                self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                let value = self.copy_fence_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                self.copy_queue.Signal(&self.copy_fence, value)?;
+                Ok(value)
+            });
+            match sent {
+                Ok(v) => v,
+                Err(e) => fail(format_args!("slab clear copies could not be sent on the copy queue ({e})")),
+            }
+        };
+        lease.closed();
+        COPY_COUNTS[CopyClass::Object as usize].fetch_add(clears.len() as u64, Ordering::Relaxed);
+        COPY_COUNTS[COPY_CLASSES + CopyClass::Object as usize].fetch_add(total_bytes, Ordering::Relaxed);
+        COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+        COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
+        /// Returns the closed copy list to `COPY_LISTS` once `copy_fence` reaches
+        /// `clear_fence`, dropping the allocator lease first.
+        struct ClearCopyList(Option<Small>);
+        impl Drop for ClearCopyList {
+            fn drop(&mut self) {
+                if let Some((lease, list)) = self.0.take() {
+                    drop(lease);
+                    COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((0, None, list));
+                }
+            }
+        }
+        RETIRED_COPIES.lock().unwrap_or_else(|e| e.into_inner()).push((
+            clear_fence,
+            Retired(Box::new((ClearCopyList(Some((lease, list))), clears, cleared))),
+        ));
     }
 
     fn small_send(&self, number: u64) {
@@ -10019,7 +10248,7 @@ impl Host {
     /// [`Host::copy_send`] is.
     fn signal_copies(&self) {
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
-            let value = self.copy_sent.load(Ordering::Acquire) + 1;
+            let value = self.copy_fence_seq.fetch_add(1, Ordering::AcqRel) + 1;
             // SAFETY: our queue and its fence.
             if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
                 fail(format_args!("the copy queue's fence could not be signalled ({e})"));
@@ -12943,11 +13172,6 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
-        // The ranges of owned copies freed since (`CLANCY_SLAB_REUSE`):
-        // cleared on the copy queue, placed again once this has finished.
-        if crate::ownedslab::clears_waiting() {
-            self.slab_clears_send(this_submission);
-        }
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
@@ -12964,10 +13188,16 @@ impl Host {
                 crate::heapfeed::send(self, this_submission);
             }
         }
-        // Signal the copy fence immediately after all copy uploads for this
-        // submission are sent so the copy queue completes and signals
-        // concurrently with sparse/card_before/Touch::of prep work.
+        // Signal the copy fence immediately after all queue-ordered copy
+        // uploads for this submission are sent so the copy queue completes and
+        // signals concurrently with sparse/card_before/Touch::of prep work.
         self.signal_copies();
+        // Freed owned-copy slab ranges (`CLANCY_SLAB_REUSE`): cleared on the
+        // copy queue AFTER `signal_copies()` and retired directly against
+        // `self.copy_fence` so graphics/compute queues never stall on clears.
+        if crate::ownedslab::clears_waiting() {
+            self.slab_clears_send();
+        }
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
@@ -21729,7 +21959,7 @@ mod retired_lock_order_tests {
                 RETIRED_LISTS
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push_back((0, 0, Retired(Box::new(0u8))));
+                    .push_back((0, 0, Retiring::Other, Retired(Box::new(0u8))));
                 bury(u64::MAX);
             }
             stop.store(true, Ordering::Relaxed);
@@ -21757,10 +21987,17 @@ mod retired_lock_order_tests {
         let counts: Vec<Arc<AtomicUsize>> = (0..N).map(|_| Arc::new(AtomicUsize::new(0))).collect();
         for (i, c) in counts.iter().enumerate() {
             let object = Counted(c.clone());
-            match i % 4 {
-                0 => RETIRED_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push_back((0, 0, Retired(Box::new(object)))),
-                1 => RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((i as u64, Retired(Box::new(object)))),
-                2 => RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).push((i as u64, 0, Box::new(object))),
+            match i % 5 {
+                0 => RETIRED_LISTS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back((0, 0, Retiring::Other, Retired(Box::new(object)))),
+                1 => RETIRED_LISTS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back((0, 0, Retiring::RtPrebuilt, Retired(Box::new(object)))),
+                2 => RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((i as u64, None, Retired(Box::new(object)))),
+                3 => RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).push((i as u64, 0, Box::new(object))),
                 _ => retire(object),
             }
             if i % 512 == 511 {
@@ -21783,5 +22020,52 @@ mod retired_lock_order_tests {
         // A later bury drops nothing again.
         bury(u64::MAX);
         assert!(counts.iter().all(|c| c.load(Ordering::SeqCst) == 1));
+    }
+
+    #[test]
+    fn split_reaper_chunks_caps_subbatches_and_keeps_oversized_singletons() {
+        const MB: usize = 1 << 20;
+        let entries: Vec<ReleaseEntry> = vec![
+            (0, 20 * MB, Box::new(1u8)),
+            (0, 20 * MB, Box::new(2u8)),
+            (0, 10 * MB, Box::new(3u8)),
+            (0, 48 * MB, Box::new(4u8)),
+            (0, 12 * MB, Box::new(5u8)),
+        ];
+        let chunks = split_reaper_chunks(entries, 32 * MB);
+        let sizes: Vec<(usize, usize)> = chunks.iter().map(|(b, v)| (*b, v.len())).collect();
+        assert_eq!(sizes, vec![(20 * MB, 1), (30 * MB, 2), (48 * MB, 1), (12 * MB, 1)]);
+    }
+
+    #[test]
+    fn retiring_release_only_and_rt_classification() {
+        assert!(Retiring::PlacedTexture.is_release_only());
+        assert!(Retiring::PlacedHeap.is_release_only());
+        assert!(Retiring::RtPrebuilt.is_release_only());
+        assert!(!Retiring::Other.is_release_only());
+        assert!(!Retiring::CopyHeap.is_release_only());
+        assert!(!Retiring::RtStructure.is_release_only());
+        assert!(Retiring::RtStructure.is_rt());
+        assert!(Retiring::RtPrebuilt.is_rt());
+        assert!(!Retiring::PlacedTexture.is_rt());
+    }
+
+    #[test]
+    fn bury_propagates_cleared_list_stamp_during_retired_drop() {
+        use std::sync::{Arc, Mutex};
+        let observed = Arc::new(Mutex::new(None));
+        struct Probe(Arc<Mutex<Option<u64>>>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                *self.0.lock().unwrap() = current_cleared_list_stamp();
+            }
+        }
+        RETIRED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((0, Some(777), Retired(Box::new(Probe(observed.clone())))));
+        bury(u64::MAX);
+        assert_eq!(*observed.lock().unwrap(), Some(777));
+        assert_eq!(current_cleared_list_stamp(), None);
     }
 }
