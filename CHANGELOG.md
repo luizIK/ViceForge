@@ -1,11 +1,13 @@
 # ViceForge — histórico de versões
 
-Base atual (4.1.1): Clancy 1.9.8 (GPL-3.0-or-later; origem em NOTICE) com as mudanças do ViceForge por cima (rebase), Pacote 1 do PengVIn v0.3.0 (GPL-3.0-or-later) e otimizações de VRAM para GPUs de 8 GB, compilado do código-fonte com `-C target-cpu=znver3` (ramo `main` em `luizIK/ViceForge`), MVFG v2+v4+v5+v6+v7 nativo em `crates/clancy-gpu/src/mvfg.hlsl` e launcher próprio ViceForge com envio de issues/logs e auto-updater via GitHub Releases, e OptiScaler v10 + FixFel + MFG Unlocker no zip completo da release (`third_party/optiscaler/`); opcional: OptiScaler v10 + FixFel + MFG Unlocker no lugar do frame gen do ViceForge (`optiscaler-ligar.cmd`) e no VODKA (`optiscaler-vodka-ligar.cmd`). Instalar: `atualizar-para-4.0.cmd`; recompilar: `tools\compilar-clancy.cmd`; voltar: `voltar-para-3.5.3.cmd`. Versões 3.0–3.5.3 usavam base Clancy 1.9.1; 1.0–2.7, Clancy 1.7.8.
+Base atual (4.1.2): Clancy 1.9.8 (GPL-3.0-or-later; origem em NOTICE) com as mudanças do ViceForge por cima (rebase), Pacote 1 do PengVIn v0.3.0 (GPL-3.0-or-later) e otimizações de VRAM de curto e médio prazo para GPUs de 8 GB, compilado do código-fonte com `-C target-cpu=znver3` (ramo `main` em `luizIK/ViceForge`), MVFG v2+v4+v5+v6+v7 nativo em `crates/clancy-gpu/src/mvfg.hlsl` e launcher próprio ViceForge com envio de issues/logs e auto-updater via GitHub Releases, e OptiScaler v10 + FixFel + MFG Unlocker no zip completo da release (`third_party/optiscaler/`); opcional: OptiScaler v10 + FixFel + MFG Unlocker no lugar do frame gen do ViceForge (`optiscaler-ligar.cmd`) e no VODKA (`optiscaler-vodka-ligar.cmd`). Instalar: `atualizar-para-4.0.cmd`; recompilar: `tools\compilar-clancy.cmd`; voltar: `voltar-para-3.5.3.cmd`. Versões 3.0–3.5.3 usavam base Clancy 1.9.1; 1.0–2.7, Clancy 1.7.8.
 
 SHA-256 dos binários:
 
 | Arquivo | Base / Patch | SHA-256 |
 |---|---|---|
+| bin/clancy.exe (4.1.2) | Clancy 1.9.8 + ViceForge 4.1.2 (VRAM médio prazo 8 GB: PSO LRU `2400`, pool de posições RT em RAM L0, slabs RT 1 MB, heaps de tiles 8 MB + prioridade `Elevated`, `CLANCY_SLAB_REUSE` ativo, piso elástico `1856–2000–2150 MB` + trava anti-recusa; `znver3`) | 5318c8e0e801f8de227f0f2af372a69f77c1e2bd097532603d02e2fd8645f922 |
+| ViceForge Launcher.exe (4.1.2) | ViceForge Launcher 4.1.2 (`VICEFORGE_VERSION` 4.1.2; `znver3`) | 95c1cce07bbf03fa9e7bbe7b04ae12642ee52c32400d95560f2c8fb39c9eae4c |
 | bin/clancy.exe (4.1.1) | Clancy 1.9.8 + ViceForge 4.1.1 (VRAM curto prazo 8 GB: `BUFOBJ_MAPPED`/`CARD_COPIES` 128 MB + fast-spill L0 + evicção de buffers frios, budget de streaming elástico para baixo `1600–2000–2150 MB` com histerese assimétrica; `znver3`) | 30bee5b07f33f7756760b22aa9d86085cc1c8582c0d79cd8ad1fc1bf04e6e338 |
 | ViceForge Launcher.exe (4.1.1) | ViceForge Launcher 4.1.1 (`VICEFORGE_VERSION` lida automaticamente de `VERSION`; `znver3`) | 7548b7a4796a41fe976222b812a670eae9a80a0216f3b60ef33f1d27d4a67481 |
 | bin/clancy.exe (4.1.0) | Clancy 1.9.8 + ViceForge 4.1.0 (PengVIn Pacote 1: FSR 4 Lite INT8, Mip LOD bias, pulo real de DoF + Heat Haze, 4 hot-jobs AVX2, atMemoryPool 4×, watchdog load-time, correções vidro/celular/HDR; `constant_heap` opt-in p/ preservar `CLANCY_FED_MAPPED`; `znver3`) | 44ac3f52659f509ecf6a70b6b6daecbf73acbabc53501cf76b154610ceb2228a |
@@ -26,6 +28,25 @@ SHA-256 dos binários:
 | clancy-mvfg-v3.exe | patches/mvfg-v3.hlsl | f3a65d17d8b011d7b4f396d5284196498fdd64e1a8e5241469fcce8383ab7f33 |
 | clancy-mvfg-v4.exe | patches/mvfg-v4.hlsl | ade2dbbc6160e5dd90f11182a0dc2d1fc13494748e08d3db1778e952c5a94cb5 |
 | clancy-mvfg-v5.exe | patches/mvfg-v5.hlsl | a3d4ff749c7a868b6ac6514e9f35ebd07fe683eeff0d1342fd7efffee6be4838 |
+
+## 4.1.2 — 19/12/2026
+**Pacote de médio prazo de VRAM para GPUs de 8 GB + correção da fome de texturas sob captura externa** (backup prévio `v4.1.1` / `viceforge-4.1.1` criado via `tools\backup-git.ps1`; cache de shaders 100% preservado em `manifest 290cb6fb8c87a80d.12`):
+- **Evicção LRU de PSOs gráficos frios (`crates/clancy-gpu/src/pipeline/{make.rs,make/hydrate.rs}`, `pipeline.rs`, `draw.rs`, `host.rs`)**:
+  - `Pending.made` migrado de `OnceLock` permanente para `MadeSlot` (`RwLock<Made>`) com `Arc<HostPipeline>`.
+  - Nova varredura `trim_cold_pipelines` a cada 5 s (`CLANCY_PSO_LRU_CAP`, padrão `2400` em GPUs ≤ 8 GB; `0` desativa): libera até 64 PSOs gráficos frios por ciclo (sem uso há ≥ 1800 frames, ou ≥ 900 frames acima do budget até 1800) **somente quando o blob compilado já está em disco** e nunca descartando compute/lasting (sombras, culling, skin-bake). Os PSOs descartados são aposentados via `host::retire` após listas em voo e recarregam do blob em cache caso precisem voltar — atacando os **1.788 MB** de `no pool` (`8.297` PSOs mantidos em 98 min).
+- **Pool de posições de triângulos do Ray Tracing em RAM L0 (`crates/clancy-gpu/src/sparse.rs`, `heaps.rs`)**:
+  - Novo `heaps::Kind::L0Tiles` (`D3D12_HEAP_TYPE_CUSTOM`, `NOT_AVAILABLE`, `L0`) para `Class::Positions` (`Copies._pool`, usado apenas pelos 6 shaders de reflexo `RaytraceVBuffer_*` em hit confirmado), controlado por `CLANCY_RT_POSITIONS_L0` (ativo por padrão em GPUs dedicadas ≤ 8 GB, com fallback automático para `CardTiles` se o driver recusar; `0` volta para VRAM) — libera **~150–250+ MB** direto do pool `ray tracing` sem perda visual.
+- **Slabs de Ray Tracing menores + desmapeamento rápido sob pressão (`crates/clancy-gpu/src/rt.rs`, `sparse.rs`, `launcher.ini`)**:
+  - `SLAB_SMALL` reduzido de `2 → 1 MiB` (`CLANCY_RT_SLAB_MB=1` no `launcher.ini`), reduzindo fragmentação interna dos BLAS pré-construídos.
+  - `sparse::send` reduz o tempo ocioso de unmap de tiles de `2,0 s → 0,5 s` quando a VRAM está acima do `target`.
+- **Menos folga perdida em heaps + reuso de slabs de cópias + correção de prioridade WDDM (`crates/clancy-gpu/src/heaps.rs`, `ownedslab.rs`)**:
+  - `Kind::CardTiles` (TLAS, BLAS dinâmicos e geometria streamada) corrigido de `Priority::Low` para **`Priority::Elevated`**, evitando que o WDDM despeje TLAS/malhas antes de texturas frias.
+  - `SMALL_HEAPS_TILES` reduzido de `16 → 8 MiB` e `CLANCY_SMALL_HEAPS` ativado por padrão em GPUs ≤ 8 GB (libera heaps reservas após 1 sweep acima do budget), atacando os `224–566 MB` de `free in heaps`.
+  - `CLANCY_SLAB_REUSE` ativado por padrão em GPUs ≤ 8 GB (limpa na fila de cópia e reutiliza espaços livres nos slabs de 16 MiB de `owned_copy`), atacando os `493–593 MB` de `title memory copies`.
+- **Correção do piso elástico + trava anti-fome de texturas (`crates/clancy-gpu/src/pager.rs`)**:
+  - Piso elástico inferior elevado de `1600 → 1856 MiB` (`elastic 1856-2000-2150`), protegendo ~900+ MB de texturas ao lado de ~900–940 MB de geometria mesmo quando o AMD Instant Replay reduz o budget DXGI.
+  - Nova trava anti-recusa (`ELASTIC_STARVE_REFUSALS = 256` recusas/frame) impede qualquer redução adicional quando o streaming já está sob pressão, e a margem de recuperação foi suavizada de `192 → 128 MiB`.
+- **Cache intacto & validação**: `CLANCY_PSO_LRU_CAP` e `CLANCY_RT_POSITIONS_L0` registradas em `RUNTIME_ONLY` (`168 → 170`), `shader-key` preservado (`manifest 290cb6fb8c87a80d.12`), **964 testes unitários de `clancy-gpu` aprovados (0 falhas)**.
 
 ## 4.1.1 — 19/12/2026
 **Otimizações de curto prazo de VRAM para GPUs de 8 GB** (mantendo 100% intacto o cache `manifest 290cb6fb8c87a80d.12` e o `CLANCY_FED_MAPPED` zero-copy; backup prévio `v4.1.0` / `viceforge-4.1.0` verificado via `tools\backup-git.ps1`):

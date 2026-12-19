@@ -265,13 +265,30 @@ fn make() -> Option<ID3D12Heap> {
     Some(heap)
 }
 
-/// `CLANCY_SLAB_REUSE=1`: copies placed in ranges freed by others
-/// ([`reuse_buffer`]), with `CLANCY_COPY_SLAB` on. Off by default.
+/// `CLANCY_SLAB_REUSE`: copies placed in ranges freed by others
+/// ([`reuse_buffer`]), with `CLANCY_COPY_SLAB` on. Defaults to ON on small-VRAM
+/// cards (`<= 8 GiB`) so dead holes inside 16 MiB owned-copy slabs are cleared
+/// on the copy queue and reused instead of stranding VRAM (`0` / `off` disables).
+fn parse_reuse_on(env: Option<&str>, small_card: bool) -> bool {
+    match env.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => true,
+        _ => small_card,
+    }
+}
+
 pub(crate) fn reuse_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let small = match crate::cardmem::small_card() {
+        Some(s) => s,
+        None => return clancy_core::switch::on("CLANCY_SLAB_REUSE"),
+    };
     *ON.get_or_init(|| {
-        let on = clancy_core::switch::on("CLANCY_SLAB_REUSE");
-        tracing::info!(on, "perf: owned host copies placed in ranges freed by others (CLANCY_SLAB_REUSE)");
+        let on = parse_reuse_on(std::env::var("CLANCY_SLAB_REUSE").ok().as_deref(), small);
+        tracing::info!(on, small_vram = small, "perf: owned host copies placed in ranges freed by others (CLANCY_SLAB_REUSE)");
         on
     })
 }
@@ -890,5 +907,14 @@ mod tests {
         assert_eq!(chunks(ALIGN, ALIGN).collect::<Vec<_>>(), [(ALIGN, ALIGN)]);
         let three = chunks(0, 2 * LARGEST + ALIGN).collect::<Vec<_>>();
         assert_eq!(three, [(0, LARGEST), (LARGEST, LARGEST), (2 * LARGEST, ALIGN)]);
+    }
+
+    #[test]
+    fn slab_reuse_defaults_on_for_small_cards() {
+        assert!(parse_reuse_on(None, true));
+        assert!(!parse_reuse_on(None, false));
+        assert!(!parse_reuse_on(Some("0"), true));
+        assert!(!parse_reuse_on(Some("off"), true));
+        assert!(parse_reuse_on(Some("1"), false));
     }
 }

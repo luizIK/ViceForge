@@ -3143,7 +3143,7 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
-        let out = matches!(self.quad_class(p), Quad::Pixels(0, _))
+        let out = matches!(self.quad_class(&p), Quad::Pixels(0, _))
             && !p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
         #[cfg(feature = "diagnostics")]
         if out {
@@ -3158,12 +3158,12 @@ impl State {
     /// sample mask leaves out pixels of the quad, with their bits for its
     /// pixel stage; `p` itself otherwise, and while the variant is being made
     /// or when it cannot be (drawn whole, as without the mask).
-    fn quad_pipeline<'p>(&mut self, p: &'p HostPipeline) -> &'p HostPipeline {
+    fn quad_pipeline(&mut self, p: std::sync::Arc<HostPipeline>) -> std::sync::Arc<HostPipeline> {
         #[cfg(feature = "diagnostics")]
         if self.quad_mask.is_some() {
             self.quad_used();
         }
-        let Quad::Pixels(pixels, _partial) = self.quad_class(p) else {
+        let Quad::Pixels(pixels, _partial) = self.quad_class(&p) else {
             return p;
         };
         #[cfg(feature = "diagnostics")]
@@ -3755,7 +3755,7 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
-        if !self.bind(list, p, false) {
+        if !self.bind(list, &p, false) {
             return false;
         }
         if !self.input_buffers(list, p.slots, indexed) {
@@ -5002,13 +5002,13 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
-        if !self.bind(list, p, true) {
+        if !self.bind(list, &p, true) {
             list.draw_counts.dropped();
             return;
         }
-        self.observe_rr_dispatch(p);
+        self.observe_rr_dispatch(&p);
         let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let [x, y, z] = if threads { groups_of(&p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -5025,7 +5025,7 @@ impl State {
         if fenced {
             crate::rt::gather_fence(list);
         }
-        match group_base(p) {
+        match group_base(&p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
                 // SAFETY: an open list with everything set; the parameter
@@ -5071,7 +5071,7 @@ impl State {
         let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
         let (targets, depth): (&[usize], _) =
             if compute { (&[], None) } else { (&self.targets, Some((self.depth, self.depth_state != DEPTH_READ))) };
-        crate::passrec::before(list, p, what, || self.record_views(p, compute), targets, depth)
+        crate::passrec::before(list, &p, what, || self.record_views(&p, compute), targets, depth)
     }
 
     /// The views the tables of `p`'s stages name, as the title's records
@@ -7295,7 +7295,7 @@ impl State {
         if p.compute || p.mesh {
             return;
         }
-        crate::hudless::before_target_draw(list, target as This, p, triangle);
+        crate::hudless::before_target_draw(list, target as This, &p, triangle);
     }
 
     pub(crate) fn draw(
@@ -7793,7 +7793,7 @@ impl State {
         // in parts if its program's record can pass that
         // (`crate::indirect::bounded` says no), else as the title made it.
         let based = if kind == DISPATCH && max == 1 && count.is_none() {
-            group_base(p)
+            group_base(&p)
         } else {
             None
         };
@@ -7851,7 +7851,7 @@ impl State {
                 return false;
             };
             #[cfg(feature = "diagnostics")]
-            note_based(exempt, parts.is_some().then_some(p));
+            note_based(exempt, parts.is_some().then_some(&*p));
             // Diagnostics: whether a record executed as made by its count's
             // bound asks more than the host runs.
             #[cfg(feature = "diagnostics")]
@@ -7873,7 +7873,7 @@ impl State {
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
-            DISPATCH => self.bind(list, p, true),
+            DISPATCH => self.bind(list, &p, true),
             _ => false,
         };
         if !ran {
@@ -7881,7 +7881,7 @@ impl State {
             return false;
         }
         if kind == DISPATCH {
-            self.observe_rr_dispatch(p);
+            self.observe_rr_dispatch(&p);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -9487,7 +9487,7 @@ impl State {
             return;
         };
         let p = self.quad_pipeline(p);
-        self.capture_omm_source(p, base_vertex);
+        self.capture_omm_source(&p, base_vertex);
     }
 
     fn find_draw_shadow(&self, title_va: u64, len: u64) -> Option<std::sync::Arc<crate::shadow::Shadow>> {

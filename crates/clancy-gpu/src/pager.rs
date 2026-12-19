@@ -627,15 +627,19 @@ const AUTO_SEPARATE_MB: u64 = 2000;
 const SEPARATE_RISE: u64 = 150 << 20;
 
 /// How far the elastic budget may ratchet DOWN below the lowered base on small
-/// cards when VRAM exceeds its WDDM target (2000 -> 1600 MiB), bytes;
+/// cards when VRAM exceeds its WDDM target (2000 -> 1856 MiB), bytes;
 /// `CLANCY_STREAM_ELASTIC_FLOOR_MB` overrides (`0` disables downward elastic).
-const SEPARATE_DROP: u64 = 400 << 20;
+/// Keeping the default floor at 1856 MiB preserves ~900+ MiB for streamed
+/// textures alongside ~900-940 MiB of geometry pieces (1600 MiB starved
+/// textures down to ~500 MiB with 15-22M refusals/min when external capture
+/// cut DXGI VRAM budget).
+const SEPARATE_DROP: u64 = 144 << 20;
 const ELASTIC_FLOOR_MIN: u64 = 1024 << 20;
-const AUTO_FLOOR_MIN: u64 = 1500 << 20;
+const AUTO_FLOOR_MIN: u64 = 1800 << 20;
 
 /// The downward elastic floor for a pool lowered to `lowered`: on 8 GB cards
-/// with the CPU's chunks apart (`separate`), `lowered - 400 MiB` (at least
-/// `1500 MiB`, i.e. 1600 MiB for a 2000 MiB base); on larger cards or when
+/// with the CPU's chunks apart (`separate`), `lowered - 144 MiB` (at least
+/// `1800 MiB`, i.e. 1856 MiB for a 2000 MiB base); on larger cards or when
 /// `CLANCY_STREAM_ELASTIC_FLOOR_MB=0`, equal to `lowered` (no downward drop).
 fn elastic_floor(lowered: u64, separate: bool, asked: Option<u64>) -> u64 {
     let floor = match asked {
@@ -2197,11 +2201,15 @@ static ELASTIC_HEADROOM_FRAMES: AtomicU64 = AtomicU64::new(0);
 const ELASTIC_STEP: u64 = 32 << 20;
 const ELASTIC_CALM: u64 = 300;
 /// Asymmetric hysteresis for recovering back up toward [`ELASTIC_BASE`] after
-/// a downward ratchet: requires 192 MiB under `target` sustained for ~3 s (90
+/// a downward ratchet: requires 128 MiB under `target` sustained for ~3 s (90
 /// frames), then steps +32 MiB every 15 frames so VRAM never oscillates.
-const ELASTIC_RECOVER_MARGIN: u64 = 192 << 20;
+const ELASTIC_RECOVER_MARGIN: u64 = 128 << 20;
 const ELASTIC_RECOVER_FRAMES: u64 = 90;
 const ELASTIC_RECOVER_STEP_CADENCE: u64 = 15;
+/// Anti-starvation refusal guard: if the title suffers at least this many
+/// streaming refusals in a single frame (~350-450k/min at 23-30 FPS), pause
+/// downward ratcheting so streamed textures never collapse into missing LODs.
+const ELASTIC_STARVE_REFUSALS: u64 = 256;
 
 /// Whether the elastic budget can rise a step: under `most`, with the card's
 /// use a step under its target.
@@ -2260,8 +2268,9 @@ fn elastic_next_with_floor(
 ) -> u64 {
     let used_ceil = used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP;
     // Downward ratchet when the card is over its WDDM target: lock in any
-    // pool headroom the title freed down to `floor`, never under `used_ceil`.
-    if card > target && budget > floor {
+    // pool headroom the title freed down to `floor`, never under `used_ceil`,
+    // and never while the title is actively starving under heavy refusals.
+    if card > target && budget > floor && refused < ELASTIC_STARVE_REFUSALS {
         let lower = floor.max(used_ceil);
         if budget > lower {
             return budget.saturating_sub(ELASTIC_STEP).max(lower);
@@ -2957,58 +2966,75 @@ mod tests {
     #[test]
     fn downward_elastic_ratchets_under_vram_pressure_and_recovers_with_hysteresis() {
         const MB: u64 = 1 << 20;
-        let (floor, base, most) = (1600 * MB, 2000 * MB, 2150 * MB);
+        let (floor, base, most) = (1856 * MB, 2000 * MB, 2150 * MB);
         let target = 6080 * MB;
 
-        // Defaults: 2000 MiB base on 8 GB separate pool drops to 1600 MiB floor; 0 disables.
-        assert_eq!(elastic_floor(2000 * MB, true, None), 1600 * MB);
+        // Defaults: 2000 MiB base on 8 GB separate pool drops to 1856 MiB floor; 0 disables.
+        assert_eq!(elastic_floor(2000 * MB, true, None), 1856 * MB);
         assert_eq!(elastic_floor(2000 * MB, false, None), 2000 * MB);
         assert_eq!(elastic_floor(2000 * MB, true, Some(0)), 2000 * MB);
         assert_eq!(elastic_floor(2000 * MB, true, Some(1536)), 1536 * MB);
         assert_eq!(elastic_floor(2000 * MB, true, Some(500)), 1024 * MB);
         assert_eq!(elastic_floor(2000 * MB, true, Some(2500)), 2000 * MB);
 
-        // Card over target, pool used dipped to 1700 MB: ratchets down 32 MiB even with refusals.
+        // Card over target, pool used dipped to 1860 MB, low refusals (< 256): ratchets down 32 MiB.
         assert_eq!(
-            elastic_next_with_floor(base, floor, base, most, 1700 * MB, 50, 0, 0, target + 200 * MB, 0, target),
+            elastic_next_with_floor(base, floor, base, most, 1860 * MB, 50, 0, 0, target + 200 * MB, 0, target),
             base - ELASTIC_STEP
         );
-        // Never drops below `used` rounded up to ELASTIC_STEP (1700 -> 1728 MiB).
+        // Anti-starvation guard: heavy refusals (>= ELASTIC_STARVE_REFUSALS) block downward ratchet.
         assert_eq!(
-            elastic_next_with_floor(1728 * MB, floor, base, most, 1700 * MB, 0, 10, 0, target + 200 * MB, 0, target),
-            1728 * MB
+            elastic_next_with_floor(
+                base,
+                floor,
+                base,
+                most,
+                1860 * MB,
+                ELASTIC_STARVE_REFUSALS,
+                0,
+                0,
+                target + 200 * MB,
+                0,
+                target
+            ),
+            base
+        );
+        // Never drops below `used` rounded up to ELASTIC_STEP (1860 -> 1888 MiB).
+        assert_eq!(
+            elastic_next_with_floor(1888 * MB, floor, base, most, 1860 * MB, 0, 10, 0, target + 200 * MB, 0, target),
+            1888 * MB
         );
         // Never drops below `floor` even when `used` is lower.
         assert_eq!(
             elastic_next_with_floor(floor, floor, base, most, 1400 * MB, 0, 10, 0, target + 200 * MB, 0, target),
             floor
         );
-        // Below `base`, tiny headroom (< 192 MiB) does NOT bounce back up (hysteresis).
+        // Below `base`, tiny headroom (< 128 MiB) does NOT bounce back up (hysteresis).
         assert_eq!(
-            elastic_next_with_floor(1728 * MB, floor, base, most, 1700 * MB, 100, 0, ELASTIC_RECOVER_FRAMES, target - 64 * MB, 0, target),
-            1728 * MB
+            elastic_next_with_floor(1888 * MB, floor, base, most, 1860 * MB, 100, 0, ELASTIC_RECOVER_FRAMES, target - 64 * MB, 0, target),
+            1888 * MB
         );
-        // Below `base`, comfortable headroom (>= 192 MiB) but not sustained yet: holds steady.
+        // Below `base`, comfortable headroom (>= 128 MiB) but not sustained yet: holds steady.
         assert_eq!(
-            elastic_next_with_floor(1728 * MB, floor, base, most, 1700 * MB, 0, 0, ELASTIC_RECOVER_FRAMES - 1, target - 256 * MB, 0, target),
-            1728 * MB
+            elastic_next_with_floor(1888 * MB, floor, base, most, 1860 * MB, 0, 0, ELASTIC_RECOVER_FRAMES - 1, target - 192 * MB, 0, target),
+            1888 * MB
         );
-        // Sustained comfortable headroom (>= 192 MiB for >= 90 frames): steps back up +32 MiB toward base.
+        // Sustained comfortable headroom (>= 128 MiB for >= 90 frames): steps back up +32 MiB toward base.
         assert_eq!(
-            elastic_next_with_floor(1728 * MB, floor, base, most, 1700 * MB, 0, 0, ELASTIC_RECOVER_FRAMES, target - 256 * MB, 0, target),
-            1728 * MB + ELASTIC_STEP
+            elastic_next_with_floor(1888 * MB, floor, base, most, 1860 * MB, 0, 0, ELASTIC_RECOVER_FRAMES, target - 192 * MB, 0, target),
+            1888 * MB + ELASTIC_STEP
         );
         // Recovery caps at `base` (doesn't jump directly past `base`).
         assert_eq!(
-            elastic_next_with_floor(base - 16 * MB, floor, base, most, 1700 * MB, 0, 0, ELASTIC_RECOVER_FRAMES, target - 256 * MB, 0, target),
+            elastic_next_with_floor(base - 16 * MB, floor, base, most, 1860 * MB, 0, 0, ELASTIC_RECOVER_FRAMES, target - 192 * MB, 0, target),
             base
         );
     }
 
     #[test]
     fn rest_budget_follows_downward_elastic_below_lowered() {
-        let _serial = title_of_statics(1700 * MIB, 2000 * MIB);
-        ELASTIC_FLOOR.store(1600 * MIB, Relaxed);
+        let _serial = title_of_statics(1860 * MIB, 2000 * MIB);
+        ELASTIC_FLOOR.store(1856 * MIB, Relaxed);
         ELASTIC_BASE.store(2000 * MIB, Relaxed);
         ELASTIC_MOST.store(2150 * MIB, Relaxed);
         ELASTIC_NOW.store(2000 * MIB, Relaxed);

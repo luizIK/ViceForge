@@ -2287,11 +2287,12 @@ fn said_skipped(hash: &str, why: &str) {
 
 // ---- the prebuilt structures' buffers ----
 
-/// Default slab size on >= 10 GiB cards (4 MiB) and <= 8 GiB cards (2 MiB).
-/// Smaller slabs on 8 GB cards empty and return committed VRAM much sooner when
-/// streamed drawables unload or compact (`CLANCY_RT_SLAB_MB` 1..=8 overrides).
+/// Default slab size on >= 10 GiB cards (4 MiB) and <= 8 GiB cards (1 MiB).
+/// 1 MiB slabs on 8 GB cards halve internal fragmentation so slabs empty and
+/// return committed VRAM sooner when streamed drawables unload or compact
+/// (`CLANCY_RT_SLAB_MB` 1..=8 overrides).
 const SLAB_DEFAULT: u64 = 4 << 20;
-const SLAB_SMALL: u64 = 2 << 20;
+const SLAB_SMALL: u64 = 1 << 20;
 
 fn parse_rt_slab_bytes(env: Option<&str>, small_card: bool) -> u64 {
     env.and_then(|v| v.trim().parse::<u64>().ok())

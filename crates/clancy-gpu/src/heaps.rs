@@ -113,32 +113,44 @@ fn heap_size() -> u64 {
 /// largest piece ([`MOST`]).
 const SMALL_HEAPS_CARD: u64 = 32 << 20;
 /// The heaps of reserved buffers' tiles ([`Kind::CardTiles`]) with
-/// [`small_heaps`]: four of streamed geometry's chunks of 4 MiB, or many of
-/// ray tracing's of 1 MiB and 64 KiB. Each chunk lives as long as what it
-/// backs; in smaller heaps fewer of them hold a heap.
-const SMALL_HEAPS_TILES: u64 = 16 << 20;
+/// [`small_heaps`]: 8 MiB (two of streamed geometry's 4 MiB chunks, or eight
+/// of ray tracing's 1 MiB chunks). Cuts stranded tile-heap free space roughly
+/// in half on 8 GB GPUs compared to 16 MiB heaps.
+const SMALL_HEAPS_TILES: u64 = 8 << 20;
 // Checked when the crate builds: the largest piece fits, whole steps.
 const _: () = assert!(SMALL_HEAPS_CARD >= MOST && SMALL_HEAPS_CARD.is_multiple_of(STEP));
-const _: () = assert!(SMALL_HEAPS_TILES.is_multiple_of(STEP));
+const _: () = assert!(SMALL_HEAPS_TILES >= (4 << 20) && SMALL_HEAPS_TILES.is_multiple_of(STEP));
 
-/// `CLANCY_SMALL_HEAPS=1` on a card under [`SMALL_CARD`] (`crate::cardmem::small_card`, a
+/// `CLANCY_SMALL_HEAPS` on a card under [`SMALL_CARD`] (`crate::cardmem::small_card`, a
 /// `--card-budget` under it counts): the card's heaps made from then on are smaller
 /// ([`sized_for`]), and while the card's use is past its budget a quiet empty card heap goes
-/// after one sweep, not [`QUIET_SWEEPS`] ([`sweeps_to_go`]). Off by default, and until the card
-/// is known; settled once it is.
+/// after one sweep, not [`QUIET_SWEEPS`] ([`sweeps_to_go`]). Defaults to ON on small cards
+/// (`0` / `off` disables); settled once the card is known.
+fn parse_small_heaps(env: Option<&str>, small_card: bool) -> bool {
+    if !small_card {
+        return false;
+    }
+    match env.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
+        _ => true,
+    }
+}
+
 fn small_heaps() -> bool {
-    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if let Some(&on) = ON.get() {
         return on;
     }
-    if !*ASKED.get_or_init(|| clancy_core::switch::on("CLANCY_SMALL_HEAPS")) {
-        return false;
-    }
     let Some(small) = crate::cardmem::small_card() else { return false };
     *ON.get_or_init(|| {
-        tracing::info!(on = small, small_card = small, "placed buffers: smaller card heaps on a small card (CLANCY_SMALL_HEAPS)");
-        small
+        let on = parse_small_heaps(std::env::var("CLANCY_SMALL_HEAPS").ok().as_deref(), small);
+        tracing::info!(
+            on,
+            small_card = small,
+            tile_heap_mb = SMALL_HEAPS_TILES >> 20,
+            "placed buffers: smaller card heaps on a small card (CLANCY_SMALL_HEAPS)"
+        );
+        on
     })
 }
 
@@ -184,6 +196,10 @@ pub(crate) enum Kind {
     /// The card's memory, for the tiles of reserved buffers alone
     /// ([`tiles_kind`]).
     CardTiles = 4,
+    /// System memory (L0, GPU-only `NOT_AVAILABLE`), for tiles of reserved
+    /// buffers that can live in system RAM (`Class::Positions` in `crate::sparse`,
+    /// freeing 150-300+ MiB of VRAM on 8 GB GPUs).
+    L0Tiles = 5,
 }
 
 /// The kind reserved buffers' tiles are taken from (`crate::sparse`): heaps
@@ -303,14 +319,14 @@ struct Pool {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 5]> =
-    Mutex::new([const { Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0) } }; 5]);
+static POOLS: Mutex<[Pool; 6]> =
+    Mutex::new([const { Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0) } }; 6]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 5]> {
+fn pools() -> std::sync::MutexGuard<'static, [Pool; 6]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -460,6 +476,12 @@ fn make_heap(device: &ID3D12Device, kind: Kind, attempt: u64, size: u64) -> Opti
                 MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
                 ..Default::default()
             },
+            Kind::L0Tiles => D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            },
         },
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -496,7 +518,11 @@ fn make_heap(device: &ID3D12Device, kind: Kind, attempt: u64, size: u64) -> Opti
     crate::residency::set_heap(
         device,
         &heap,
-        if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
+        match kind {
+            Kind::Card => crate::residency::Priority::Critical,
+            Kind::CardTiles => crate::residency::Priority::Elevated,
+            Kind::Upload | Kind::ReadBack | Kind::Shared | Kind::L0Tiles => crate::residency::Priority::Low,
+        },
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
     Some(heap)
@@ -652,7 +678,7 @@ pub(crate) fn let_go_quiet_spares() {
     let over = figures.is_some_and(|f| f.budget != 0 && f.used > f.budget);
     let small = small_heaps();
     let low_ram = crate::lowram::on();
-    for kind in [Kind::Card, Kind::CardTiles, Kind::Upload, Kind::ReadBack, Kind::Shared] {
+    for kind in [Kind::Card, Kind::CardTiles, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::L0Tiles] {
         let Some(goes) = spare_may_go(kind, tight, low_ram) else { continue };
         let on_card = kind.place() == crate::hostmem::Place::Card;
         let needed = sweeps_to_go(on_card, small, over);
@@ -712,7 +738,7 @@ pub(crate) fn let_go_empty_card_spares() -> usize {
 fn spare_may_go(kind: Kind, card_tight: bool, low_ram: bool) -> Option<bool> {
     match kind {
         Kind::Card | Kind::CardTiles => Some(card_tight),
-        Kind::Upload | Kind::ReadBack | Kind::Shared => low_ram.then_some(true),
+        Kind::Upload | Kind::ReadBack | Kind::Shared | Kind::L0Tiles => low_ram.then_some(true),
     }
 }
 
@@ -955,7 +981,7 @@ mod size_tests {
 
     #[test]
     fn small_heaps_shrink_only_the_card_kinds() {
-        let all = [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardTiles];
+        let all = [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardTiles, Kind::L0Tiles];
         // Off (or not a small card): every kind as before.
         for kind in all {
             for size in [SMALL_CARD_HEAP, HEAP_DEFAULT] {
@@ -963,15 +989,20 @@ mod size_tests {
             }
         }
         assert_eq!(sized_for(Kind::Card, 64 << 20, true), 32 << 20);
-        assert_eq!(sized_for(Kind::CardTiles, 64 << 20, true), 16 << 20);
-        for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
+        assert_eq!(sized_for(Kind::CardTiles, 64 << 20, true), 8 << 20);
+        for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::L0Tiles] {
             assert_eq!(sized_for(kind, 64 << 20, true), 64 << 20);
         }
-        // Never larger than the heaps' size asked for (`CLANCY_HEAP_MB=32`).
+        // Never larger than the heaps' size asked for (`CLANCY_HEAP_MB=32` / `16`).
         assert_eq!(sized_for(Kind::Card, 32 << 20, true), 32 << 20);
-        assert_eq!(sized_for(Kind::CardTiles, 32 << 20, true), 16 << 20);
+        assert_eq!(sized_for(Kind::CardTiles, 32 << 20, true), 8 << 20);
+        assert_eq!(sized_for(Kind::CardTiles, 16 << 20, true), 8 << 20);
         // Still the largest piece a buffer is cut from.
         assert!(sized_for(Kind::Card, 64 << 20, true) >= MOST);
+        // Defaults ON on small cards unless explicitly disabled.
+        assert!(super::parse_small_heaps(None, true));
+        assert!(!super::parse_small_heaps(Some("0"), true));
+        assert!(!super::parse_small_heaps(None, false));
     }
 }
 

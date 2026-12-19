@@ -914,6 +914,7 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::cardmem::trim_spill();
     crate::heaps::let_go_quiet_spares();
+    crate::pipeline::trim_cold_pipelines();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);

@@ -78,6 +78,48 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
+/// Shorter unmap delay (0.5 s) when VRAM is past its WDDM target so freed
+/// dynamic BLAS, TLAS, and geometry tiles return to `Kind::CardTiles` promptly.
+const IDLE_US_TIGHT: u64 = 500_000;
+
+fn idle_us_for(card_over: bool) -> u64 {
+    if card_over { IDLE_US_TIGHT } else { IDLE_US }
+}
+
+/// Whether `Class::Positions` (the ray-tracing triangle-positions mirror used
+/// only for reflection hit normal-facing tests) maps its reserved tiles from
+/// L0 system RAM (`heaps::Kind::L0Tiles`) instead of dedicated VRAM
+/// (`CLANCY_RT_POSITIONS_L0`; defaults ON for discrete `<= 8 GiB` cards,
+/// `0` / `off` keeps positions in VRAM).
+fn parse_rt_positions_l0(env: Option<&str>, small_card: bool, uma: bool) -> bool {
+    if uma {
+        return false;
+    }
+    match env.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => true,
+        _ => small_card,
+    }
+}
+
+fn rt_positions_l0() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let Some(small) = crate::cardmem::small_card() else { return false };
+    let uma = crate::host::host_if_initialized().and_then(crate::host::Host::uma).unwrap_or(false);
+    *ON.get_or_init(|| {
+        let on = parse_rt_positions_l0(std::env::var("CLANCY_RT_POSITIONS_L0").ok().as_deref(), small, uma);
+        tracing::info!(
+            on,
+            small_vram = small,
+            uma,
+            "sparse: ray tracing triangle-positions pool backed by L0 system RAM (CLANCY_RT_POSITIONS_L0; 0 keeps VRAM)"
+        );
+        on
+    })
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -380,7 +422,13 @@ impl Sparse {
                 k.idle_at = None;
                 continue;
             }
-            match crate::heaps::tiles(&host.device, crate::heaps::tiles_kind(), self.class.pool(), self.chunk) {
+            let tiles = if self.class == Class::Positions && rt_positions_l0() {
+                crate::heaps::tiles(&host.device, crate::heaps::Kind::L0Tiles, self.class.pool(), self.chunk)
+                    .or_else(|| crate::heaps::tiles(&host.device, crate::heaps::tiles_kind(), self.class.pool(), self.chunk))
+            } else {
+                crate::heaps::tiles(&host.device, crate::heaps::tiles_kind(), self.class.pool(), self.chunk)
+            };
+            match tiles {
                 Some(tiles) => {
                     entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
                     to_map.insert((self.id, c));
@@ -528,8 +576,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
+        let idle_limit = idle_us_for(crate::cardmem::figures().is_some_and(|f| f.used > f.target()));
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at + idle_limit > now {
                 break;
             }
             idle.pop_front();
@@ -715,5 +764,17 @@ mod span_tests {
         for value in ["1", "", "00", "off"] {
             assert!(wine_no_sparse(Some(value), false), "{value:?}");
         }
+    }
+
+    #[test]
+    fn rt_positions_l0_and_adaptive_idle_defaults() {
+        assert!(super::parse_rt_positions_l0(None, true, false));
+        assert!(!super::parse_rt_positions_l0(None, false, false));
+        assert!(!super::parse_rt_positions_l0(None, true, true));
+        assert!(!super::parse_rt_positions_l0(Some("0"), true, false));
+        assert!(!super::parse_rt_positions_l0(Some("off"), true, false));
+        assert!(super::parse_rt_positions_l0(Some("1"), false, false));
+        assert_eq!(super::idle_us_for(false), super::IDLE_US);
+        assert_eq!(super::idle_us_for(true), super::IDLE_US_TIGHT);
     }
 }
