@@ -1,11 +1,13 @@
 # ViceForge — histórico de versões
 
-Base atual (4.1.2): Clancy 1.9.8 (GPL-3.0-or-later; origem em NOTICE) com as mudanças do ViceForge por cima (rebase), Pacote 1 do PengVIn v0.3.0 (GPL-3.0-or-later) e otimizações de VRAM de curto e médio prazo para GPUs de 8 GB, compilado do código-fonte com `-C target-cpu=znver3` (ramo `main` em `luizIK/ViceForge`), MVFG v2+v4+v5+v6+v7 nativo em `crates/clancy-gpu/src/mvfg.hlsl` e launcher próprio ViceForge com envio de issues/logs e auto-updater via GitHub Releases, e OptiScaler v10 + FixFel + MFG Unlocker no zip completo da release (`third_party/optiscaler/`); opcional: OptiScaler v10 + FixFel + MFG Unlocker no lugar do frame gen do ViceForge (`optiscaler-ligar.cmd`) e no VODKA (`optiscaler-vodka-ligar.cmd`). Instalar: `atualizar-para-4.0.cmd`; recompilar: `tools\compilar-clancy.cmd`; voltar: `voltar-para-3.5.3.cmd`. Versões 3.0–3.5.3 usavam base Clancy 1.9.1; 1.0–2.7, Clancy 1.7.8.
+Base atual (4.1.3): Clancy 1.9.8 (GPL-3.0-or-later; origem em NOTICE) com as mudanças do ViceForge por cima (rebase), Pacote 1 do PengVIn v0.3.0 (GPL-3.0-or-later) e otimizações de VRAM de curto e médio prazo para GPUs de 8 GB, compilado do código-fonte com `-C target-cpu=znver3` (ramo `main` em `luizIK/ViceForge`), MVFG v2+v4+v5+v6+v7 nativo em `crates/clancy-gpu/src/mvfg.hlsl` e launcher próprio ViceForge com envio de issues/logs e auto-updater via GitHub Releases, e OptiScaler v10 + FixFel + MFG Unlocker no zip completo da release (`third_party/optiscaler/`); opcional: OptiScaler v10 + FixFel + MFG Unlocker no lugar do frame gen do ViceForge (`optiscaler-ligar.cmd`) e no VODKA (`optiscaler-vodka-ligar.cmd`). Instalar: `atualizar-para-4.0.cmd`; recompilar: `tools\compilar-clancy.cmd`; voltar: `voltar-para-3.5.3.cmd`. Versões 3.0–3.5.3 usavam base Clancy 1.9.1; 1.0–2.7, Clancy 1.7.8.
 
 SHA-256 dos binários:
 
 | Arquivo | Base / Patch | SHA-256 |
 |---|---|---|
+| bin/clancy.exe (4.1.3) | Clancy 1.9.8 + ViceForge 4.1.3 (PSO LRU 100% em thread background `pso-lru` com relógio real 180 s + gate de folga de VRAM, teto elástico de streaming `1856–2000–2400 MB`; `znver3`) | e6292a53775c44b4537ff44ea4467b726d21f8c26540bb837915e6ed2214fc38 |
+| ViceForge Launcher.exe (4.1.3) | ViceForge Launcher 4.1.3 (`VICEFORGE_VERSION` 4.1.3; `znver3`) | 4b6b2fd5b4c411d46bde33467cca3ff8beb2b6ebe4fdca8083872472a00f7ff1 |
 | bin/clancy.exe (4.1.2) | Clancy 1.9.8 + ViceForge 4.1.2 (VRAM médio prazo 8 GB: PSO LRU `2400`, pool de posições RT em RAM L0, slabs RT 1 MB, heaps de tiles 8 MB + prioridade `Elevated`, `CLANCY_SLAB_REUSE` ativo, piso elástico `1856–2000–2150 MB` + trava anti-recusa; `znver3`) | 5318c8e0e801f8de227f0f2af372a69f77c1e2bd097532603d02e2fd8645f922 |
 | ViceForge Launcher.exe (4.1.2) | ViceForge Launcher 4.1.2 (`VICEFORGE_VERSION` 4.1.2; `znver3`) | 95c1cce07bbf03fa9e7bbe7b04ae12642ee52c32400d95560f2c8fb39c9eae4c |
 | bin/clancy.exe (4.1.1) | Clancy 1.9.8 + ViceForge 4.1.1 (VRAM curto prazo 8 GB: `BUFOBJ_MAPPED`/`CARD_COPIES` 128 MB + fast-spill L0 + evicção de buffers frios, budget de streaming elástico para baixo `1600–2000–2150 MB` com histerese assimétrica; `znver3`) | 30bee5b07f33f7756760b22aa9d86085cc1c8582c0d79cd8ad1fc1bf04e6e338 |
@@ -28,6 +30,16 @@ SHA-256 dos binários:
 | clancy-mvfg-v3.exe | patches/mvfg-v3.hlsl | f3a65d17d8b011d7b4f396d5284196498fdd64e1a8e5241469fcce8383ab7f33 |
 | clancy-mvfg-v4.exe | patches/mvfg-v4.hlsl | ade2dbbc6160e5dd90f11182a0dc2d1fc13494748e08d3db1778e952c5a94cb5 |
 | clancy-mvfg-v5.exe | patches/mvfg-v5.hlsl | a3d4ff749c7a868b6ac6514e9f35ebd07fe683eeff0d1342fd7efffee6be4838 |
+
+## 4.1.3 — 19/12/2026
+**Eliminação dos spikes de 5 em 5 segundos + fim da queda temporária de resolução de texturas** (backup prévio `v4.1.2` / `viceforge-4.1.2` via `tools\backup-git.ps1`; cache de shaders preservado em `manifest 290cb6fb8c87a80d.12`):
+- **PSO LRU 100% assíncrono em thread dedicada (`crates/clancy-gpu/src/pipeline/make.rs`)**:
+  - Na 4.1.2, `trim_cold_pipelines` rodava de forma síncrona na thread de submissão dentro de `host::sweep()`, segurando o lock `SHARED` enquanto consultava `manifest::expected` + `blobs::on_disk` e causando spikes periódicos de **85–119 ms a cada 5,0 s**.
+  - Agora `trim_cold_pipelines` apenas inicia uma thread de baixa prioridade (`pso-lru`, `THREAD_PRIORITY_BELOW_NORMAL`), retornando em ~1 ns na thread de submissão. A varredura roda a cada 10 s, faz snapshot rápido de atômicos sob `SHARED`, solta o lock antes de consultar `manifest`/`blobs`, usa relógio real (`used_ms`: **180 s** ocioso normal / **90 s** acima do budget — sem acelerar em menus a 60 FPS), sobe o cap padrão para `3000` e só atua quando a VRAM está a `< 384 MiB` do `target` (ou acima de `4500` PSOs), evitando churn quando há 400–700 MB de VRAM sobrando.
+- **Teto elástico de streaming ampliado para `2400 MB` (`crates/clancy-gpu/src/pager.rs`)**:
+  - Com a economia de VRAM da 4.1.2 mantendo a RX 6600 com **320–733 MB abaixo do budget** (`5,96–6,37 / 6,70 GB`, RT em `182–222 MB`), o teto antigo de `2150 MB` (`SEPARATE_RISE = 150 MiB`) passou a segurar o streaming artificialmente e disparar `pressure level 4` mesmo com centenas de MB livres.
+  - `SEPARATE_RISE` elevado de `150 → 400 MiB` (`elastic 1856-2000-2400`): o pool só expande acima de `2000 MB` quando existe folga real de VRAM abaixo do `target` e recua automaticamente se a VRAM apertar.
+- **Validação**: `shader-key` intacto (`manifest 290cb6fb8c87a80d.12`), **964 testes unitários de `clancy-gpu` aprovados (0 falhas)**.
 
 ## 4.1.2 — 19/12/2026
 **Pacote de médio prazo de VRAM para GPUs de 8 GB + correção da fome de texturas sob captura externa** (backup prévio `v4.1.1` / `viceforge-4.1.1` criado via `tools\backup-git.ps1`; cache de shaders 100% preservado em `manifest 290cb6fb8c87a80d.12`):

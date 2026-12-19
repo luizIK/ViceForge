@@ -180,6 +180,10 @@ pub(crate) struct Pending {
     /// The frame a draw or dispatch last asked for it in, 0 before any
     /// ([`use_counts`]).
     used: AtomicU64,
+    /// Host wall-clock ms (`crate::host::now_ms`) when a draw or dispatch last
+    /// asked for it (0 before any); used by background PSO LRU eviction so
+    /// 60 FPS menu/loading screens do not accelerate eviction.
+    used_ms: AtomicU64,
     /// Queued in the first lane and not finished ([`FIRST_WAITING`]).
     first: AtomicBool,
     /// One of its shaders draws the title's shadows, by its name
@@ -242,6 +246,7 @@ impl Pending {
             dropped_in: AtomicU64::new(u64::MAX),
             base: None,
             used: AtomicU64::new(0),
+            used_ms: AtomicU64::new(0),
             first: AtomicBool::new(false),
             shadow: OnceLock::new(),
             cull: OnceLock::new(),
@@ -267,6 +272,7 @@ impl Pending {
             dropped_in: AtomicU64::new(u64::MAX),
             base: Some(base.clone()),
             used: AtomicU64::new(0),
+            used_ms: AtomicU64::new(0),
             first: AtomicBool::new(false),
             shadow: OnceLock::new(),
             cull: OnceLock::new(),
@@ -1272,6 +1278,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
     let frame = crate::frame::current();
     if p.used.load(Ordering::Relaxed) != frame {
         p.used.store(frame, Ordering::Relaxed);
+        p.used_ms.store(crate::host::now_ms(), Ordering::Relaxed);
     }
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
@@ -2036,16 +2043,22 @@ pub(crate) fn use_counts(frames: u64) -> [u64; 2] {
 
 /// Default resident graphics PSO soft cap on small-VRAM cards (`<= 8 GiB`):
 /// cold graphics pipelines beyond this cap whose compiled blobs are already on
-/// disk are evicted in LRU order so AMD's `no pool` (~70 KB VRAM + ~180 KB RAM
-/// per PSO) does not grow unboundedly across multi-hour sessions.
-const PSO_LRU_CAP_SMALL: usize = 2400;
+/// disk are evicted in LRU order on a dedicated low-priority background thread
+/// so AMD's `no pool` (~70 KB VRAM + ~180 KB RAM per PSO) stays bounded without
+/// EVER blocking the submission thread.
+const PSO_LRU_CAP_SMALL: usize = 3000;
 const PSO_LRU_CAP_MIN: usize = 512;
-const PSO_LRU_SWEEP_MS: u64 = 5_000;
-const PSO_LRU_BATCH: usize = 64;
-const PSO_LRU_IDLE_NORMAL: u64 = 1_800;
-const PSO_LRU_IDLE_TIGHT: u64 = 900;
+const PSO_LRU_HARD_EXTRA: usize = 1500;
+const PSO_LRU_SWEEP_S: u64 = 10;
+const PSO_LRU_BATCH: usize = 32;
+/// Wall-clock idle thresholds (ms): 3 minutes normal, 90 s when over budget.
+const PSO_LRU_IDLE_NORMAL_MS: u64 = 180_000;
+const PSO_LRU_IDLE_TIGHT_MS: u64 = 90_000;
+/// Only trim down to `cap` when VRAM is within this margin of `target`, or
+/// when resident graphics PSOs exceed `cap + PSO_LRU_HARD_EXTRA`.
+const PSO_LRU_VRAM_MARGIN: u64 = 384 << 20;
 
-static PSO_SWEEP_AT: AtomicU64 = AtomicU64::new(0);
+static PSO_LRU_THREAD: OnceLock<()> = OnceLock::new();
 static PSO_EVICTED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static PSO_EVICTED_REPORTED: AtomicU64 = AtomicU64::new(0);
 
@@ -2072,76 +2085,124 @@ fn pso_lru_cap() -> usize {
             tracing::info!(
                 cap,
                 small_vram = small,
-                "pipelines: cold graphics PSO LRU eviction active (CLANCY_PSO_LRU_CAP; 0 disables)"
+                "pipelines: background cold graphics PSO LRU eviction active (CLANCY_PSO_LRU_CAP; 0 disables)"
             );
         }
         cap
     })
 }
 
-/// From `host::sweep` (rate-limited to every 5 s): evicts the coldest resident
-/// non-lasting graphics pipelines whose compiled blobs are already cached on
-/// disk when resident graphics pipelines exceed `CLANCY_PSO_LRU_CAP` (or the
-/// tighter target while VRAM is over budget). Evicted pipelines are retired
-/// cleanly after in-flight submissions and rehydrate from disk blobs on demand.
+/// Called from `host::sweep`: ensures the low-priority background PSO LRU
+/// trimmer thread is running once render phases are built, returning
+/// immediately with zero work on the submission thread.
 pub(crate) fn trim_cold_pipelines() {
     if !PHASES_DONE.load(Ordering::Relaxed) {
         return;
     }
+    if pso_lru_cap() == usize::MAX {
+        return;
+    }
+    PSO_LRU_THREAD.get_or_init(|| {
+        let _ = std::thread::Builder::new().name("pso-lru".to_owned()).spawn(pso_lru_loop);
+    });
+}
+
+fn pso_lru_loop() {
+    // Keep strictly below normal priority so it never preempts render or title threads.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+    loop {
+        std::thread::sleep(Duration::from_secs(PSO_LRU_SWEEP_S));
+        if crate::host::lost() {
+            return;
+        }
+        pso_lru_step();
+    }
+}
+
+/// One pass of background cold graphics PSO eviction:
+/// 1. Only runs when VRAM is getting close to `target` (`card + 384 MiB >= target`)
+///    OR resident graphics PSOs exceed `cap + 1500` (avoiding churn when VRAM has
+///    plenty of free headroom).
+/// 2. Holds `SHARED` only long enough to read fast atomics (never calls disk I/O
+///    or shader-container parsing under `SHARED`).
+/// 3. Evicts at most `PSO_LRU_BATCH` (32) cold non-lasting graphics PSOs whose
+///    compiled blobs are verified on disk, retiring them via `host::retire`.
+fn pso_lru_step() {
     let cap = pso_lru_cap();
-    if cap == usize::MAX {
+    if cap == usize::MAX || !PHASES_DONE.load(Ordering::Relaxed) {
         return;
     }
     let now_ms = crate::host::now_ms();
-    let prev = PSO_SWEEP_AT.load(Ordering::Relaxed);
-    if now_ms.saturating_sub(prev) < PSO_LRU_SWEEP_MS
-        || PSO_SWEEP_AT.compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_err()
-    {
-        return;
-    }
-    let frame = crate::frame::current();
-    let over_budget = crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used >= f.budget);
-    let target = if over_budget { (cap * 3 / 4).max(1600).min(cap) } else { cap };
-    let idle_frames = if over_budget { PSO_LRU_IDLE_TIGHT } else { PSO_LRU_IDLE_NORMAL };
-    if frame < idle_frames {
-        return;
-    }
+    let figures = crate::cardmem::figures();
+    let over_budget = figures.is_some_and(|f| f.budget != 0 && f.used >= f.budget);
+    let vram_tight = figures.is_some_and(|f| f.budget != 0 && f.used.saturating_add(PSO_LRU_VRAM_MARGIN) >= f.target());
     let resident = KEPT_FOR_DRAWS.load(Ordering::Relaxed) as usize;
+    let target = if over_budget {
+        (cap * 3 / 4).max(2000).min(cap)
+    } else if vram_tight {
+        cap
+    } else {
+        cap.saturating_add(PSO_LRU_HARD_EXTRA)
+    };
     if resident <= target {
         return;
     }
+    let idle_ms = if over_budget { PSO_LRU_IDLE_TIGHT_MS } else { PSO_LRU_IDLE_NORMAL_MS };
+    if now_ms < idle_ms {
+        return;
+    }
+    let cutoff_ms = now_ms.saturating_sub(idle_ms);
     let want = (resident - target).min(PSO_LRU_BATCH);
-    let cutoff = frame.saturating_sub(idle_frames);
 
-    // Collect cold graphics candidates under `SHARED`, then release `SHARED` before touching `QUEUE`.
-    let mut candidates: Vec<(u64, Arc<Pending>)> = {
+    // Step 1: Fast atomic-only snapshot under `SHARED` (zero disk/manifest/shader work under lock).
+    let mut snapshot: Vec<(u64, Arc<Pending>)> = {
         let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
         let Some(all) = shared.as_ref() else { return };
         all.values()
             .filter_map(|p| {
-                if p.computes() || p.lasting() || p.maker.load(Ordering::Acquire) != 0 {
+                if p.computes() || p.maker.load(Ordering::Acquire) != 0 {
                     return None;
                 }
-                let last_used = p.used.load(Ordering::Relaxed);
-                if last_used >= cutoff || !p.made.is_ready() {
+                let last_ms = p.used_ms.load(Ordering::Relaxed);
+                if last_ms >= cutoff_ms || !p.made.is_ready() {
                     return None;
                 }
-                let on_disk = super::manifest::expected(&p.key).as_deref().is_some_and(super::blobs::on_disk);
-                on_disk.then(|| (last_used, p.clone()))
+                Some((last_ms, p.clone()))
             })
             .collect()
     };
+    if snapshot.is_empty() {
+        return;
+    }
+    snapshot.sort_unstable_by_key(|(last_ms, _)| *last_ms);
+
+    // Step 2: Outside `SHARED`, pick up to `want` non-lasting graphics PSOs with blobs on disk.
+    let mut candidates: Vec<Arc<Pending>> = Vec::with_capacity(want);
+    for (_, p) in snapshot {
+        if candidates.len() >= want {
+            break;
+        }
+        if p.lasting() {
+            continue;
+        }
+        let on_disk = super::manifest::expected(&p.key).as_deref().is_some_and(super::blobs::on_disk);
+        if on_disk {
+            candidates.push(p);
+        }
+    }
     if candidates.is_empty() {
         return;
     }
-    candidates.sort_unstable_by_key(|(last_used, _)| *last_used);
-    candidates.truncate(want);
 
+    // Step 3: Evict under `QUEUE` lock one by one (microseconds per item) and retire outside lock.
     let mut retired: Vec<Arc<HostPipeline>> = Vec::with_capacity(candidates.len());
-    for (_, p) in candidates {
+    for p in candidates {
         let evicted = {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            if p.used.load(Ordering::Acquire) >= cutoff
+            if p.used_ms.load(Ordering::Acquire) >= cutoff_ms
                 || p.maker.load(Ordering::Acquire) != 0
                 || p.queue_state.load(Ordering::Acquire) != MAKING
             {
@@ -2175,8 +2236,9 @@ pub(crate) fn trim_cold_pipelines() {
             evicted_total = total,
             resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
             target,
+            vram_tight,
             over_budget,
-            "pipelines: cold graphics PSOs evicted to reclaim VRAM (CLANCY_PSO_LRU_CAP)"
+            "pipelines: cold graphics PSOs evicted in background to reclaim VRAM (CLANCY_PSO_LRU_CAP)"
         );
     }
 }

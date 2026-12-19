@@ -622,9 +622,13 @@ fn cpu_cap_bytes() -> u64 {
 const AUTO_SEPARATE_MB: u64 = 2000;
 
 /// How far the elastic budget rises over the lowered one with the CPU's
-/// chunks apart (2000 -> 2150 MB), bytes; `CLANCY_STREAM_ELASTIC_MOST_MB`
-/// names its most instead.
-const SEPARATE_RISE: u64 = 150 << 20;
+/// chunks apart (2000 -> 2400 MB), bytes; `CLANCY_STREAM_ELASTIC_MOST_MB`
+/// names its most instead. With 4.1.2's RT L0 positions + slab reuse + small
+/// tile heaps freeing 400-700 MB of VRAM headroom on 8 GB GPUs, allowing the
+/// elastic ceiling up to 2400 MB (only while real VRAM headroom exists under
+/// `target`) prevents artificial 2150 MB refusals and temporary texture LOD
+/// thinning when VRAM has hundreds of MB free.
+const SEPARATE_RISE: u64 = 400 << 20;
 
 /// How far the elastic budget may ratchet DOWN below the lowered base on small
 /// cards when VRAM exceeds its WDDM target (2000 -> 1856 MiB), bytes;
@@ -2837,7 +2841,7 @@ mod tests {
         // The switch and the elastic budget's most.
         assert!(super::separate_asked(None, true) && !super::separate_asked(None, false));
         assert!(!super::separate_asked(Some(" 0 "), true) && super::separate_asked(Some("on"), false));
-        assert_eq!(super::elastic_most(mb(2000), mb(3977), mb(8192), true, None), mb(2150));
+        assert_eq!(super::elastic_most(mb(2000), mb(3977), mb(8192), true, None), mb(2400));
         assert_eq!(super::elastic_most(mb(3000), mb(3977), mb(8192), false, None), mb(3977));
         assert_eq!(super::elastic_most(mb(2000), mb(3977), mb(8192), true, Some(1800)), mb(2000));
         assert_eq!(super::elastic_most(mb(2000), mb(3977), mb(8192), true, Some(9000)), mb(3977));
