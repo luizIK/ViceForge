@@ -1,11 +1,13 @@
 # ViceForge — histórico de versões
 
-Base atual (4.1.0): Clancy 1.9.8 (GPL-3.0-or-later; origem em NOTICE) com as mudanças do ViceForge por cima (rebase) e o Pacote 1 portado do PengVIn v0.3.0 (GPL-3.0-or-later), compilado do código-fonte com `-C target-cpu=znver3` (ramo `main` em `luizIK/ViceForge`), MVFG v2+v4+v5+v6+v7 nativo em `crates/clancy-gpu/src/mvfg.hlsl` e launcher próprio ViceForge com envio de issues/logs e auto-updater via GitHub Releases, e OptiScaler v10 + FixFel + MFG Unlocker no zip completo da release (`third_party/optiscaler/`); opcional: OptiScaler v10 + FixFel + MFG Unlocker no lugar do frame gen do ViceForge (`optiscaler-ligar.cmd`) e no VODKA (`optiscaler-vodka-ligar.cmd`). Instalar: `atualizar-para-4.0.cmd`; recompilar: `tools\compilar-clancy.cmd`; voltar: `voltar-para-3.5.3.cmd`. Versões 3.0–3.5.3 usavam base Clancy 1.9.1; 1.0–2.7, Clancy 1.7.8.
+Base atual (4.1.1): Clancy 1.9.8 (GPL-3.0-or-later; origem em NOTICE) com as mudanças do ViceForge por cima (rebase), Pacote 1 do PengVIn v0.3.0 (GPL-3.0-or-later) e otimizações de VRAM para GPUs de 8 GB, compilado do código-fonte com `-C target-cpu=znver3` (ramo `main` em `luizIK/ViceForge`), MVFG v2+v4+v5+v6+v7 nativo em `crates/clancy-gpu/src/mvfg.hlsl` e launcher próprio ViceForge com envio de issues/logs e auto-updater via GitHub Releases, e OptiScaler v10 + FixFel + MFG Unlocker no zip completo da release (`third_party/optiscaler/`); opcional: OptiScaler v10 + FixFel + MFG Unlocker no lugar do frame gen do ViceForge (`optiscaler-ligar.cmd`) e no VODKA (`optiscaler-vodka-ligar.cmd`). Instalar: `atualizar-para-4.0.cmd`; recompilar: `tools\compilar-clancy.cmd`; voltar: `voltar-para-3.5.3.cmd`. Versões 3.0–3.5.3 usavam base Clancy 1.9.1; 1.0–2.7, Clancy 1.7.8.
 
 SHA-256 dos binários:
 
 | Arquivo | Base / Patch | SHA-256 |
 |---|---|---|
+| bin/clancy.exe (4.1.1) | Clancy 1.9.8 + ViceForge 4.1.1 (VRAM curto prazo 8 GB: `BUFOBJ_MAPPED`/`CARD_COPIES` 128 MB + fast-spill L0 + evicção de buffers frios, budget de streaming elástico para baixo `1600–2000–2150 MB` com histerese assimétrica; `znver3`) | 30bee5b07f33f7756760b22aa9d86085cc1c8582c0d79cd8ad1fc1bf04e6e338 |
+| ViceForge Launcher.exe (4.1.1) | ViceForge Launcher 4.1.1 (`VICEFORGE_VERSION` lida automaticamente de `VERSION`; `znver3`) | 7548b7a4796a41fe976222b812a670eae9a80a0216f3b60ef33f1d27d4a67481 |
 | bin/clancy.exe (4.1.0) | Clancy 1.9.8 + ViceForge 4.1.0 (PengVIn Pacote 1: FSR 4 Lite INT8, Mip LOD bias, pulo real de DoF + Heat Haze, 4 hot-jobs AVX2, atMemoryPool 4×, watchdog load-time, correções vidro/celular/HDR; `constant_heap` opt-in p/ preservar `CLANCY_FED_MAPPED`; `znver3`) | 44ac3f52659f509ecf6a70b6b6daecbf73acbabc53501cf76b154610ceb2228a |
 | ViceForge Launcher.exe (4.1.0) | ViceForge Launcher 4.1.0 (opção **FSR 4 Lite (INT8)** em Versão do FSR + saves sempre na pasta `data` da instalação; `znver3`) | 0b52ac731c88938afe665ece51c78b908c4321475ee928d4222d82d5d317f424 |
 | ViceForge Launcher.exe (4.0.7) | ViceForge Launcher 4.0.7 (issue preenchida + zip local e auto-updater via `luizIK/ViceForge` Releases com SHA-256) | 9f17eae87b322f4b94aeaf460e8538d7b7aaf4bbbe7a2a888fdfc7757de94ce0 |
@@ -24,6 +26,19 @@ SHA-256 dos binários:
 | clancy-mvfg-v3.exe | patches/mvfg-v3.hlsl | f3a65d17d8b011d7b4f396d5284196498fdd64e1a8e5241469fcce8383ab7f33 |
 | clancy-mvfg-v4.exe | patches/mvfg-v4.hlsl | ade2dbbc6160e5dd90f11182a0dc2d1fc13494748e08d3db1778e952c5a94cb5 |
 | clancy-mvfg-v5.exe | patches/mvfg-v5.hlsl | a3d4ff749c7a868b6ac6514e9f35ebd07fe683eeff0d1342fd7efffee6be4838 |
+
+## 4.1.1 — 19/12/2026
+**Otimizações de curto prazo de VRAM para GPUs de 8 GB** (mantendo 100% intacto o cache `manifest 290cb6fb8c87a80d.12` e o `CLANCY_FED_MAPPED` zero-copy; backup prévio `v4.1.0` / `viceforge-4.1.0` verificado via `tools\backup-git.ps1`):
+- **Redução do teto de cópias em VRAM + fast-spill L0 + evicção de buffers frios (`crates/clancy-gpu/src/shadow.rs`)**:
+  - Teto padrão em GPUs ≤ 8 GB reduzido de `384 → 128 MiB` em `CLANCY_BUFOBJ_MAPPED_MB` e de `256 → 128 MiB` em `CLANCY_CARD_COPIES_MB` (liberando ~256 MiB imediatos de VRAM; overflow vai sem staging para RAM L0 via `CLANCY_BUFOBJ_L0_SPILL`).
+  - Quando a VRAM já está no/acima do `target` do WDDM, novos buffer objects (`Shadow::uploaded_copy`) vão direto para RAM L0 sem ocupar mais VRAM.
+  - Varredura de evicção de buffers ReBAR frios (`trim_cold_uploaded_mapped`, controlada por `CLANCY_BUFOBJ_EVICT=0` para desativar; máx. 1×/s sob pressão de VRAM): libera cópias ReBAR sem uso há ≥ 15 s (≥ 5 s acima do budget) que não estão em nenhuma lista nem descriptor slot, e reporta a contagem/MB despejados na linha de `CLANCY_BUFOBJ_MAPPED`.
+- **Budget de streaming elástico para baixo com histerese assimétrica (`crates/clancy-gpu/src/pager.rs`, `cardmem.rs`)**:
+  - Novo piso elástico inferior `ELASTIC_FLOOR` (`1600 MiB` para base `2000 MiB` em GPUs de 8 GB; `CLANCY_STREAM_ELASTIC_FLOOR_MB=0` desativa): quando a VRAM passa do `target`, o budget acompanha qualquer memória que o jogo libera (ratchet em passos de 32 MiB, **nunca abaixo do uso atual** para não gerar tempestade de recusas e **sem reduzir os budgets de categoria** para evitar "texturas massinha"), impedindo saltos de +400 MB de volta ao estouro WDDM.
+  - Recuperação assimétrica de volta até `2000 MiB`: exige folga real de **≥ 192 MiB abaixo do `target` por ~3 s (90 frames)**, subindo suavemente +32 MiB a cada 15 frames para eliminar oscilações.
+  - `session watch` agora exibe a faixa completa (`elastic 1600-2000-2150`).
+- **Versão automática no Launcher (`apps/clancy-launcher/{build.rs,src/paths.rs}`)**: `VICEFORGE_VERSION` agora é lida em tempo de compilação do arquivo `VERSION` (em vez de ficar fixa em `"4.0.9"`), exibindo corretamente `v4.1.1` no cabeçalho e no auto-updater.
+- **Cache intacto & validação**: `CLANCY_BUFOBJ_EVICT` e `CLANCY_STREAM_ELASTIC_FLOOR_MB` registradas em `RUNTIME_ONLY` (`166 → 168`), `shader-key` preservado (`manifest 290cb6fb8c87a80d.12`), **961 testes unitários de `clancy-gpu` aprovados (0 falhas)**.
 
 ## 4.1.0 — 18/12/2026
 **PengVIn v0.3.0 — Pacote 1 (Quick Wins de GPU, CPU, nitidez, estabilidade longa e polimento visual)** portado para Windows D3D12 preservando 100% o cache de shaders (`manifest 290cb6fb8c87a80d.12`; backup prévio `v4.0.7` / `viceforge-4.0.7` criado via `tools\backup-git.ps1`):

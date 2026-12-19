@@ -5,10 +5,26 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/clancy-icon.res");
+    println!("cargo:rerun-if-changed=../../VERSION");
+    println!("cargo:rerun-if-env-changed=CLANCY_RELEASE_VERSION");
+
+    let dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
+    let version = std::env::var("CLANCY_RELEASE_VERSION")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::fs::read_to_string(std::path::Path::new(&dir).join("../../VERSION"))
+                .ok()
+                .and_then(|s| s.lines().next().map(|l| l.trim().to_owned()))
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+    println!("cargo:rustc-env=VICEFORGE_VERSION={version}");
+
     let windows_msvc = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
         && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     if windows_msvc {
-        let dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
         println!("cargo:rustc-link-arg-bins={dir}\\assets\\clancy-icon.res");
     }
 }

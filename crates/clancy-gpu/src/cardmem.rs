@@ -916,8 +916,12 @@ impl StreamMinute {
         let pool = self.pool.map_or_else(
             || "pool not open".to_owned(),
             |p| {
-                let elastic = if p.base != 0 && p.most > p.base {
-                    format!(", elastic {}-{}", mb(p.base), mb(p.most))
+                let elastic = if p.base != 0 && (p.most > p.base || (p.floor != 0 && p.floor < p.base)) {
+                    if p.floor != 0 && p.floor < p.base {
+                        format!(", elastic {}-{}-{}", mb(p.floor), mb(p.base), mb(p.most))
+                    } else {
+                        format!(", elastic {}-{}", mb(p.base), mb(p.most))
+                    }
                 } else {
                     String::new()
                 };
@@ -1651,6 +1655,7 @@ mod placement_budget_tests {
             used: 2999 * MB,
             budget: 3064 * MB,
             from: "automatic for this card's memory",
+            floor: 3000 * MB,
             base: 3000 * MB,
             most: 3977 * MB,
             refused: 0,
@@ -1677,7 +1682,7 @@ mod placement_budget_tests {
         assert!(line.contains("pressure level off"), "{line}");
         assert!(line.contains("10 requests done (2 failed)"), "{line}");
         assert!(line.ends_with("texture upgrades a frame not read"), "{line}");
-        let m = StreamMinute { pool: Some(crate::pager::PoolMinute { base: 0, most: 0, ..pool }), upgrades: Some((20, true)), ..m };
+        let m = StreamMinute { pool: Some(crate::pager::PoolMinute { floor: 0, base: 0, most: 0, ..pool }), upgrades: Some((20, true)), ..m };
         let line = m.text();
         assert!(line.contains("(automatic for this card's memory), "), "{line}");
         assert!(line.ends_with("texture upgrades a frame 20 (asked)"), "{line}");

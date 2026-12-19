@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 166] = [
+const RUNTIME_ONLY: [&str; 168] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_OPTION_SCRIPT",
@@ -370,6 +370,7 @@ const RUNTIME_ONLY: [&str; 166] = [
     "CLANCY_TEXHEAP_MB",
     "CLANCY_BUFOBJ_MAPPED_MB",
     "CLANCY_BUFOBJ_L0_SPILL",
+    "CLANCY_BUFOBJ_EVICT",
     "CLANCY_CARD_COPIES_MB",
     "CLANCY_BIND_SPARE_MB",
     "CLANCY_RT_SLAB_MB",
@@ -384,6 +385,7 @@ const RUNTIME_ONLY: [&str; 166] = [
     "CLANCY_STREAM_CATEGORY_EXTRA_MB",
     "CLANCY_CARD_MARGIN_MB",
     "CLANCY_STREAM_ELASTIC_MOST_MB",
+    "CLANCY_STREAM_ELASTIC_FLOOR_MB",
     "CLANCY_RT_COMPACT_MOST",
     // ViceForge 4.1.0 (PengVIn Pacote 1) runtime knobs: FSR 4 model selection,
     // negative upscaler Mip LOD bias, true DoF pass skip, Heat Haze toggle,

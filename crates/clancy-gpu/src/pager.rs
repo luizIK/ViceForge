@@ -626,6 +626,27 @@ const AUTO_SEPARATE_MB: u64 = 2000;
 /// names its most instead.
 const SEPARATE_RISE: u64 = 150 << 20;
 
+/// How far the elastic budget may ratchet DOWN below the lowered base on small
+/// cards when VRAM exceeds its WDDM target (2000 -> 1600 MiB), bytes;
+/// `CLANCY_STREAM_ELASTIC_FLOOR_MB` overrides (`0` disables downward elastic).
+const SEPARATE_DROP: u64 = 400 << 20;
+const ELASTIC_FLOOR_MIN: u64 = 1024 << 20;
+const AUTO_FLOOR_MIN: u64 = 1500 << 20;
+
+/// The downward elastic floor for a pool lowered to `lowered`: on 8 GB cards
+/// with the CPU's chunks apart (`separate`), `lowered - 400 MiB` (at least
+/// `1500 MiB`, i.e. 1600 MiB for a 2000 MiB base); on larger cards or when
+/// `CLANCY_STREAM_ELASTIC_FLOOR_MB=0`, equal to `lowered` (no downward drop).
+fn elastic_floor(lowered: u64, separate: bool, asked: Option<u64>) -> u64 {
+    let floor = match asked {
+        Some(0) => lowered,
+        Some(mb) => (mb << 20).clamp(ELASTIC_FLOOR_MIN, lowered),
+        None if separate => lowered.saturating_sub(SEPARATE_DROP).max(AUTO_FLOOR_MIN).min(lowered),
+        None => lowered,
+    };
+    floor & !0xFFFF
+}
+
 /// The elastic budget's most for a pool lowered to `lowered` from `own` in
 /// `arena` bytes: the title's own within the arena (Clancy 1.9.8), or with the
 /// CPU's chunks apart `lowered` and [`SEPARATE_RISE`] (`asked`, MB, in its
@@ -785,10 +806,11 @@ fn lower_budget() {
     if separate {
         tracing::info!(
             gpu_budget_mb = asked >> 20,
+            elastic_floor_mb = ELASTIC_FLOOR.load(Relaxed) >> 20,
             elastic_most_mb = ELASTIC_MOST.load(Relaxed) >> 20,
             cpu_cap_mb = cpu_cap_bytes() >> 20,
             "streamed memory: the CPU's chunks counted apart (CLANCY_STREAM_CPU_SEPARATE; 0: as Clancy 1.9.8): the pool's \
-             budget is the GPU's alone, as in ViceForge 3.5.3"
+             budget is the GPU's alone, elastic downward floor active (CLANCY_STREAM_ELASTIC_FLOOR_MB; 0 disables)"
         );
     }
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
@@ -821,10 +843,15 @@ fn above_own_line(asked: u64, own: u64, source: &str) -> String {
 /// rise to the title's own within the arena ("The elastic budget"), whether
 /// the lowered one was asked for at launch or set for the card.
 fn set_elastic(lowered: u64, own: u64, arena: u64) {
-    let asked = std::env::var("CLANCY_STREAM_ELASTIC_MOST_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-    ELASTIC_MOST.store(elastic_most(lowered, own, arena, cpu_separate(), asked), Relaxed);
+    let asked_most = std::env::var("CLANCY_STREAM_ELASTIC_MOST_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+    let asked_floor = std::env::var("CLANCY_STREAM_ELASTIC_FLOOR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+    let separate = cpu_separate();
+    ELASTIC_FLOOR.store(elastic_floor(lowered, separate, asked_floor), Relaxed);
+    ELASTIC_MOST.store(elastic_most(lowered, own, arena, separate, asked_most), Relaxed);
     ELASTIC_BASE.store(lowered, Relaxed);
     ELASTIC_NOW.store(lowered, Relaxed);
+    ELASTIC_HEADROOM_FRAMES.store(0, Relaxed);
+    ELASTIC_FLOOR_SAID.store(false, Relaxed);
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -1182,10 +1209,12 @@ fn pause_ceiling_for(used: u64, own: u64, room: Option<u64>, past_room: bool) ->
 }
 
 /// The budget the title's rests at out of its streaming pause, in bytes: the
-/// lowered one, or the elastic one where that has risen past it
-/// ([`ELASTIC_NOW`]). A loan is repaid down to it, never under it.
+/// elastic budget ([`ELASTIC_NOW`]) where set (which may rise above or ratchet
+/// down below [`LOWERED`] under VRAM pressure), else [`LOWERED`]. A loan is
+/// repaid down to it, never under it.
 fn rest_budget() -> u64 {
-    LOWERED.load(Relaxed).max(ELASTIC_NOW.load(Relaxed))
+    let now = ELASTIC_NOW.load(Relaxed);
+    if now != 0 { now } else { LOWERED.load(Relaxed) }
 }
 
 /// The budget once the streaming pause is over, with `used` in use: down
@@ -2086,7 +2115,8 @@ pub(crate) struct PoolMinute {
     pub(crate) budget: u64,
     /// Where the budget came from ([`budget_from`]).
     pub(crate) from: &'static str,
-    /// The elastic budget's least and most, bytes; 0 where it is not elastic.
+    /// The elastic budget's downward floor, base and most, bytes; 0 where it is not elastic.
+    pub(crate) floor: u64,
     pub(crate) base: u64,
     pub(crate) most: u64,
     /// Hand-outs refused since the start (all reasons).
@@ -2103,6 +2133,7 @@ pub(crate) fn pool_minute() -> Option<PoolMinute> {
         used,
         budget,
         from: budget_from(BUDGET_FROM.load(Relaxed)),
+        floor: ELASTIC_FLOOR.load(Relaxed),
         base: ELASTIC_BASE.load(Relaxed),
         most: ELASTIC_MOST.load(Relaxed),
         refused: REFUSED_TOTAL.load(Relaxed),
@@ -2143,22 +2174,34 @@ static REFUSED_FOR_BUDGET: AtomicU64 = AtomicU64::new(0);
 // millions of hand-outs a minute. That room, less the
 // allocator's one spare heap, counts as room under the target.
 
-/// The budget set for this card, and the most the elastic one rises to (the
-/// title's own, within the arena); 0: none set, nothing moves.
+/// The downward floor, base budget set for this card, and the most the elastic
+/// one rises to (the title's own, within the arena); 0: none set, nothing moves.
+static ELASTIC_FLOOR: AtomicU64 = AtomicU64::new(0);
 static ELASTIC_BASE: AtomicU64 = AtomicU64::new(0);
 static ELASTIC_MOST: AtomicU64 = AtomicU64::new(0);
-/// The elastic budget now, between [`ELASTIC_BASE`] and [`ELASTIC_MOST`]: its own
+/// The elastic budget now, between [`ELASTIC_FLOOR`] and [`ELASTIC_MOST`]: its own
 /// state, apart from the title's budget, which a loan in the streaming pause also
 /// raises. Out of the pause the title's budget rests at it ([`rest_budget`]), so a
-/// loan's repayment never takes back the elastic rise. Written under the title's lock.
+/// loan's repayment never takes back an elastic move. Written under the title's lock.
 static ELASTIC_NOW: AtomicU64 = AtomicU64::new(0);
 /// Whether a refusal at the elastic budget's most was said ([`elastic_step`]).
 static ELASTIC_TOP_SAID: AtomicBool = AtomicBool::new(false);
+/// Whether stepping below [`ELASTIC_BASE`] under VRAM pressure was logged once.
+static ELASTIC_FLOOR_SAID: AtomicBool = AtomicBool::new(false);
 /// Refusals for the budget at the last step, and frames since one.
 static ELASTIC_SEEN: AtomicU64 = AtomicU64::new(0);
 static ELASTIC_CALM_FRAMES: AtomicU64 = AtomicU64::new(0);
+/// Consecutive frames with comfortable VRAM headroom (`>= ELASTIC_RECOVER_MARGIN`
+/// under `target`) while `ELASTIC_NOW < ELASTIC_BASE` (asymmetric hysteresis).
+static ELASTIC_HEADROOM_FRAMES: AtomicU64 = AtomicU64::new(0);
 const ELASTIC_STEP: u64 = 32 << 20;
 const ELASTIC_CALM: u64 = 300;
+/// Asymmetric hysteresis for recovering back up toward [`ELASTIC_BASE`] after
+/// a downward ratchet: requires 192 MiB under `target` sustained for ~3 s (90
+/// frames), then steps +32 MiB every 15 frames so VRAM never oscillates.
+const ELASTIC_RECOVER_MARGIN: u64 = 192 << 20;
+const ELASTIC_RECOVER_FRAMES: u64 = 90;
+const ELASTIC_RECOVER_STEP_CADENCE: u64 = 15;
 
 /// Whether the elastic budget can rise a step: under `most`, with the card's
 /// use a step under its target.
@@ -2183,10 +2226,68 @@ pub(crate) fn elastic_room(used: u64, budget: u64, card: u64, room: u64, target:
     Some((elastic_grows(budget, most, card, room, target), elastic_roof(budget, most, used, card, room, target)))
 }
 
-/// The elastic budget's next value: `budget` now, `base` and `most` its
-/// bounds, the pool's use `used`, refusals for the budget this frame,
-/// `calm` frames without any, and the card's use against its target, of it
-/// `room` free in the texture heaps for the pool's next textures.
+/// The elastic budget's next value: `budget` now, `floor`/`base`/`most` its
+/// bounds (`floor <= base <= most`), the pool's use `used`, refusals for the
+/// budget this frame, `calm` frames without any, `headroom` consecutive frames
+/// with `>= ELASTIC_RECOVER_MARGIN` free under `target`, and the card's use
+/// against its target, of it `room` free in the texture heaps for the pool's
+/// next textures.
+///
+/// Asymmetric hysteresis:
+/// - **Downward (`card > target`)**: ratchets down by `ELASTIC_STEP` toward
+///   `floor`, NEVER below `used` rounded up to `ELASTIC_STEP` (so the title is
+///   never put into a `budget < used` refusal storm, yet cannot re-expand back
+///   into WDDM overflow once it frees streamed data).
+/// - **Upward recovery (`budget < base`)**: waits for sustained comfortable
+///   headroom (`>= ELASTIC_RECOVER_MARGIN` under `target` for `ELASTIC_RECOVER_FRAMES`),
+///   preventing ping-ponging right at the WDDM cliff.
+/// - **Upward above base (`budget >= base`)**: existing behavior (rises on
+///   refusal while `elastic_grows`, drops back toward `base` when calm or over
+///   target).
+#[allow(clippy::too_many_arguments)]
+fn elastic_next_with_floor(
+    budget: u64,
+    floor: u64,
+    base: u64,
+    most: u64,
+    used: u64,
+    refused: u64,
+    calm: u64,
+    headroom: u64,
+    card: u64,
+    room: u64,
+    target: u64,
+) -> u64 {
+    let used_ceil = used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP;
+    // Downward ratchet when the card is over its WDDM target: lock in any
+    // pool headroom the title freed down to `floor`, never under `used_ceil`.
+    if card > target && budget > floor {
+        let lower = floor.max(used_ceil);
+        if budget > lower {
+            return budget.saturating_sub(ELASTIC_STEP).max(lower);
+        }
+    }
+    // Below `base`: recover gently toward `base` only after sustained
+    // comfortable headroom under `target` (asymmetric hysteresis).
+    if budget < base {
+        let has_headroom = card.saturating_sub(room).saturating_add(ELASTIC_RECOVER_MARGIN) <= target;
+        if has_headroom && headroom >= ELASTIC_RECOVER_FRAMES {
+            return (budget + ELASTIC_STEP).min(base);
+        }
+        return budget;
+    }
+    // At or above `base`: Clancy 1.9.8's elastic rise and calm decay.
+    if refused > 0 && elastic_grows(budget, most, card, room, target) {
+        return (budget + ELASTIC_STEP).min(most);
+    }
+    if budget > base && refused == 0 && (calm >= ELASTIC_CALM || card > target) {
+        let lower = base.max(used_ceil);
+        return budget.saturating_sub(ELASTIC_STEP).max(lower).min(budget);
+    }
+    budget
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn elastic_next(
     budget: u64,
@@ -2199,15 +2300,7 @@ fn elastic_next(
     room: u64,
     target: u64,
 ) -> u64 {
-    if refused > 0 && elastic_grows(budget, most, card, room, target) {
-        return (budget + ELASTIC_STEP).min(most);
-    }
-    if budget > base && refused == 0 && (calm >= ELASTIC_CALM || card > target) {
-        // Never under the pool's use, rounded up to a step.
-        let floor = base.max(used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP);
-        return budget.saturating_sub(ELASTIC_STEP).max(floor).min(budget);
-    }
-    budget
+    elastic_next_with_floor(budget, base, base, most, used, refused, calm, 0, card, room, target)
 }
 
 /// One frame's step of the elastic budget (comment above), with the card's
@@ -2227,6 +2320,10 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64) -> Option<u64> {
 /// it rests at the new one, a loan over it still repaid as the use falls.
 fn elastic_step(total: u64, card: u64, room: u64, target: u64) -> Option<u64> {
     let base = ELASTIC_BASE.load(Relaxed);
+    let floor = {
+        let f = ELASTIC_FLOOR.load(Relaxed);
+        if f != 0 && f <= base { f } else { base }
+    };
     let refused = total.saturating_sub(ELASTIC_SEEN.swap(total, Relaxed));
     let calm = if refused > 0 {
         ELASTIC_CALM_FRAMES.store(0, Relaxed);
@@ -2234,7 +2331,16 @@ fn elastic_step(total: u64, card: u64, room: u64, target: u64) -> Option<u64> {
     } else {
         ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
     };
-    let now = ELASTIC_NOW.load(Relaxed).max(base);
+    let now = {
+        let cur = ELASTIC_NOW.load(Relaxed);
+        if cur != 0 { cur.max(floor) } else { base }
+    };
+    let headroom = if now < base && card.saturating_sub(room).saturating_add(ELASTIC_RECOVER_MARGIN) <= target {
+        ELASTIC_HEADROOM_FRAMES.fetch_add(1, Relaxed) + 1
+    } else {
+        ELASTIC_HEADROOM_FRAMES.store(0, Relaxed);
+        0
+    };
     let most = ELASTIC_MOST.load(Relaxed);
     let (used, _) = title_use();
     if refused > 0 && now >= most && !ELASTIC_TOP_SAID.swap(true, Relaxed) {
@@ -2246,9 +2352,25 @@ fn elastic_step(total: u64, card: u64, room: u64, target: u64) -> Option<u64> {
             most >> 20
         );
     }
-    let next = elastic_next(now, base, most, used, refused, calm, card, room, target);
+    let next = elastic_next_with_floor(now, floor, base, most, used, refused, calm, headroom, card, room, target);
     if next == now {
         return None;
+    }
+    if next > now && now < base {
+        // Pace upward recovery smoothly (+32 MiB every 15 frames once sustained headroom holds).
+        ELASTIC_HEADROOM_FRAMES.store(ELASTIC_RECOVER_FRAMES.saturating_sub(ELASTIC_RECOVER_STEP_CADENCE), Relaxed);
+    }
+    if next < base && !ELASTIC_FLOOR_SAID.swap(true, Relaxed) {
+        tracing::info!(
+            budget_mb = next >> 20,
+            base_mb = base >> 20,
+            floor_mb = floor >> 20,
+            used_mb = used >> 20,
+            card_mb = card >> 20,
+            target_mb = target >> 20,
+            "streamed memory: VRAM past target; elastic pool ratcheting down toward {} MB floor (CLANCY_STREAM_ELASTIC_FLOOR_MB=0 disables)",
+            floor >> 20
+        );
     }
     let l = Locked::take();
     ELASTIC_NOW.store(next, Relaxed);
@@ -2832,6 +2954,74 @@ mod tests {
         assert_eq!(elastic_next(base, base, most, 100 * MB, 0, ELASTIC_CALM, 6000 * MB, 0, target), base);
     }
 
+    #[test]
+    fn downward_elastic_ratchets_under_vram_pressure_and_recovers_with_hysteresis() {
+        const MB: u64 = 1 << 20;
+        let (floor, base, most) = (1600 * MB, 2000 * MB, 2150 * MB);
+        let target = 6080 * MB;
+
+        // Defaults: 2000 MiB base on 8 GB separate pool drops to 1600 MiB floor; 0 disables.
+        assert_eq!(elastic_floor(2000 * MB, true, None), 1600 * MB);
+        assert_eq!(elastic_floor(2000 * MB, false, None), 2000 * MB);
+        assert_eq!(elastic_floor(2000 * MB, true, Some(0)), 2000 * MB);
+        assert_eq!(elastic_floor(2000 * MB, true, Some(1536)), 1536 * MB);
+        assert_eq!(elastic_floor(2000 * MB, true, Some(500)), 1024 * MB);
+        assert_eq!(elastic_floor(2000 * MB, true, Some(2500)), 2000 * MB);
+
+        // Card over target, pool used dipped to 1700 MB: ratchets down 32 MiB even with refusals.
+        assert_eq!(
+            elastic_next_with_floor(base, floor, base, most, 1700 * MB, 50, 0, 0, target + 200 * MB, 0, target),
+            base - ELASTIC_STEP
+        );
+        // Never drops below `used` rounded up to ELASTIC_STEP (1700 -> 1728 MiB).
+        assert_eq!(
+            elastic_next_with_floor(1728 * MB, floor, base, most, 1700 * MB, 0, 10, 0, target + 200 * MB, 0, target),
+            1728 * MB
+        );
+        // Never drops below `floor` even when `used` is lower.
+        assert_eq!(
+            elastic_next_with_floor(floor, floor, base, most, 1400 * MB, 0, 10, 0, target + 200 * MB, 0, target),
+            floor
+        );
+        // Below `base`, tiny headroom (< 192 MiB) does NOT bounce back up (hysteresis).
+        assert_eq!(
+            elastic_next_with_floor(1728 * MB, floor, base, most, 1700 * MB, 100, 0, ELASTIC_RECOVER_FRAMES, target - 64 * MB, 0, target),
+            1728 * MB
+        );
+        // Below `base`, comfortable headroom (>= 192 MiB) but not sustained yet: holds steady.
+        assert_eq!(
+            elastic_next_with_floor(1728 * MB, floor, base, most, 1700 * MB, 0, 0, ELASTIC_RECOVER_FRAMES - 1, target - 256 * MB, 0, target),
+            1728 * MB
+        );
+        // Sustained comfortable headroom (>= 192 MiB for >= 90 frames): steps back up +32 MiB toward base.
+        assert_eq!(
+            elastic_next_with_floor(1728 * MB, floor, base, most, 1700 * MB, 0, 0, ELASTIC_RECOVER_FRAMES, target - 256 * MB, 0, target),
+            1728 * MB + ELASTIC_STEP
+        );
+        // Recovery caps at `base` (doesn't jump directly past `base`).
+        assert_eq!(
+            elastic_next_with_floor(base - 16 * MB, floor, base, most, 1700 * MB, 0, 0, ELASTIC_RECOVER_FRAMES, target - 256 * MB, 0, target),
+            base
+        );
+    }
+
+    #[test]
+    fn rest_budget_follows_downward_elastic_below_lowered() {
+        let _serial = title_of_statics(1700 * MIB, 2000 * MIB);
+        ELASTIC_FLOOR.store(1600 * MIB, Relaxed);
+        ELASTIC_BASE.store(2000 * MIB, Relaxed);
+        ELASTIC_MOST.store(2150 * MIB, Relaxed);
+        ELASTIC_NOW.store(2000 * MIB, Relaxed);
+        let target = 6080 * MIB;
+        let next = elastic_step(0, target + 256 * MIB, 0, target);
+        assert_eq!(next, Some(2000 * MIB - ELASTIC_STEP));
+        assert_eq!(ELASTIC_NOW.load(Relaxed), 2000 * MIB - ELASTIC_STEP);
+        assert_eq!(T_BUDGET.load(Relaxed), 2000 * MIB - ELASTIC_STEP);
+        // Settle preserves the downward ratchet below LOWERED.
+        Locked::take().settle();
+        assert_eq!(T_BUDGET.load(Relaxed), 2000 * MIB - ELASTIC_STEP);
+    }
+
     /// Three fifths of an 8 GB card's budget, at most 4000 MiB and two thirds of the
     /// process's budget, at least 2880 MiB (or half the process's budget); other cards none.
     #[test]
@@ -3276,12 +3466,15 @@ mod tests {
         LOANS.store(0, Relaxed);
         REPAID_SAID.store(0, Relaxed);
         PAUSE_SAID.store(0, Relaxed);
+        ELASTIC_FLOOR.store(0, Relaxed);
         ELASTIC_BASE.store(0, Relaxed);
         ELASTIC_MOST.store(0, Relaxed);
         ELASTIC_NOW.store(0, Relaxed);
         ELASTIC_SEEN.store(0, Relaxed);
         ELASTIC_CALM_FRAMES.store(0, Relaxed);
+        ELASTIC_HEADROOM_FRAMES.store(0, Relaxed);
         ELASTIC_TOP_SAID.store(false, Relaxed);
+        ELASTIC_FLOOR_SAID.store(false, Relaxed);
         unarm_lend();
         crate::cardmem::set_room(Some(4096 * MIB));
         serial
@@ -3327,6 +3520,7 @@ mod tests {
     /// the title of statics.
     fn elastic_of_statics(used: u64) -> std::sync::MutexGuard<'static, ()> {
         let serial = title_of_statics(used, 3000 * MIB);
+        ELASTIC_FLOOR.store(3000 * MIB, Relaxed);
         ELASTIC_BASE.store(3000 * MIB, Relaxed);
         ELASTIC_MOST.store(3977 * MIB, Relaxed);
         ELASTIC_NOW.store(3000 * MIB, Relaxed);

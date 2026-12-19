@@ -274,9 +274,9 @@ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 
 const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice): 1024 MiB on >= 10 GiB
-/// cards, 256 MiB on <= 8 GiB cards (`CLANCY_CARD_COPIES_MB` overrides).
+/// cards, 128 MiB on <= 8 GiB cards (`CLANCY_CARD_COPIES_MB` overrides).
 const CARD_MOST: u64 = 1024 << 20;
-const CARD_MOST_SMALL: u64 = 256 << 20;
+const CARD_MOST_SMALL: u64 = 128 << 20;
 
 fn parse_card_most(env: Option<&str>, small_card: bool) -> u64 {
     env.and_then(|v| v.trim().parse::<u64>().ok())
@@ -492,10 +492,11 @@ fn upload_mapped() -> bool {
 /// The most bytes of copies made by [`upload_mapped_for`] alive at once on
 /// cards with >= 10 GiB VRAM; past it copies spill to L0 or are made as before.
 const UPLOAD_MAPPED_MOST: u64 = 1024 << 20;
-/// Cap for <= 8 GiB cards (384 MiB): hot buffer objects and taken buffers stay
+/// Cap for <= 8 GiB cards (128 MiB): hot buffer objects and taken buffers stay
 /// in direct ReBAR VRAM with zero copy-queue staging, while cold buffer-object
-/// overflow spills to CPU-mapped L0 system memory (`CLANCY_BUFOBJ_L0_SPILL`).
-const UPLOAD_MAPPED_MOST_SMALL: u64 = 384 << 20;
+/// overflow spills to CPU-mapped L0 system memory (`CLANCY_BUFOBJ_L0_SPILL`),
+/// freeing ~256 MiB of VRAM compared to the 384 MiB cap on 8 GB GPUs.
+const UPLOAD_MAPPED_MOST_SMALL: u64 = 128 << 20;
 
 fn parse_upload_mapped_most(env: Option<&str>, small_card: bool) -> u64 {
     if let Some(mb) = env.and_then(|v| v.trim().parse::<u64>().ok()) {
@@ -526,6 +527,43 @@ pub(crate) static UPLOAD_MAPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 
 /// (`CLANCY_BUFOBJ_L0_SPILL`) once [`UPLOAD_MAPPED`] reaches its VRAM cap:
 /// `[bytes alive, copies made]`.
 pub(crate) static UPLOAD_L0_SPILL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Cold ReBAR VRAM buffer-object copies evicted under VRAM pressure
+/// (`trim_cold_uploaded_mapped`, `CLANCY_BUFOBJ_EVICT`): `[count, bytes]`.
+static BUFOBJ_EVICTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Timestamp (ms since start) of the last cold ReBAR buffer-object sweep so
+/// `let_go_idle` checks `BUFFERS` at most once per second.
+static BUFOBJ_SWEEP_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether cold ReBAR VRAM buffer objects (`Shadow::uploaded_copy`) are evicted
+/// when VRAM is tight (`CLANCY_BUFOBJ_EVICT`; on by default when
+/// `CLANCY_BUFOBJ_L0_SPILL` is on; `0` / `off` disables).
+fn bufobj_evict() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("CLANCY_BUFOBJ_EVICT").ok().as_deref().map(str::trim) {
+            Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
+            Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => true,
+            _ => bufobj_l0_spill(),
+        };
+        tracing::info!(on, "perf: cold ReBAR buffer-object VRAM eviction (CLANCY_BUFOBJ_EVICT)");
+        on
+    })
+}
+
+/// Whether a newly created `Shadow::uploaded_copy` should try ReBAR VRAM
+/// (`upload_mapped_for`) or go straight to L0 spill RAM because the card is
+/// already at/past its VRAM target.
+fn uploaded_vram_allowed(l0_spill: bool, card_used: Option<(u64, u64)>) -> bool {
+    if !l0_spill {
+        return true;
+    }
+    match card_used {
+        Some((used, target)) => used < target,
+        None => true,
+    }
+}
 
 /// Whether buffer-object copies (`Shadow::uploaded_copy`) spill to CPU-mapped
 /// L0 system memory (`Host::shared_buffer`) instead of allocating more VRAM
@@ -1885,6 +1923,98 @@ pub(crate) fn let_go_idle() {
         // in-flight submissions complete (never blocks the submit thread).
         crate::host::retire_release(shadow.len as usize, shadow);
     }
+    trim_cold_uploaded_mapped();
+}
+
+/// Evicts cold ReBAR VRAM buffer-object copies (`Shadow::uploaded_copy` with
+/// `written_counted > 0`) when the card's VRAM is tight so old zones do not
+/// keep `CLANCY_BUFOBJ_MAPPED_MB` pinned forever.
+///
+/// Only entries whose authoritative bytes live in title memory (`object.in_class()`)
+/// and that are held solely by `BUFFERS` (no in-flight list, no pending send, no
+/// descriptor heap view slot) are cleared; if touched again later, `lookup` recreates
+/// the copy (spilling straight to L0 RAM while VRAM stays tight) and uploads title
+/// memory on first use. Rate-limited to at most once per second.
+fn trim_cold_uploaded_mapped() {
+    const SWEEP_EVERY_MS: u64 = 1_000;
+    const IDLE_FRAMES: u64 = 4;
+    if !upload_mapped() || !bufobj_evict() || UPLOAD_MAPPED[0].load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let Some(f) = crate::cardmem::figures() else {
+        return;
+    };
+    let target = f.target();
+    if f.used + f.reserve() < target {
+        return;
+    }
+    let now_ms = crate::host::now_ms();
+    let prev = BUFOBJ_SWEEP_AT.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) < SWEEP_EVERY_MS
+        || BUFOBJ_SWEEP_AT.compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    let limit_ms = if f.used >= f.budget { 5_000 } else { 15_000 };
+    // First pass under the read lock (zero contention with recording threads).
+    let candidates: Vec<(u64, usize)> = {
+        let map = buffers();
+        map.iter()
+            .filter_map(|(&key, entry)| {
+                let in_class = entry.object.as_ref().is_some_and(|o| o.in_class());
+                if !in_class {
+                    return None;
+                }
+                let s = entry.shadow.as_ref()?;
+                if s.uploaded.is_some()
+                    && s.written_counted != 0
+                    && Arc::strong_count(s) == 1
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+                    && crate::host::references(&s.buffer) == 1
+                {
+                    Some(key)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    if candidates.is_empty() {
+        return;
+    }
+    // Second pass under the write lock (increments `OPENED`); re-verify every invariant.
+    let mut evicted: Vec<Arc<Shadow>> = Vec::with_capacity(candidates.len());
+    let mut changed_ranges: Vec<(u64, u64)> = Vec::with_capacity(candidates.len());
+    {
+        let mut map = buffers_mut();
+        for key in candidates {
+            let Some(entry) = map.get_mut(&key) else {
+                continue;
+            };
+            if !entry.object.as_ref().is_some_and(|o| o.in_class()) {
+                continue;
+            }
+            let ok = entry.shadow.as_ref().is_some_and(|s| {
+                s.uploaded.is_some()
+                    && s.written_counted != 0
+                    && Arc::strong_count(s) == 1
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+                    && crate::host::references(&s.buffer) == 1
+            });
+            if ok && let Some(shadow) = entry.shadow.take() {
+                changed_ranges.push((key.0, entry.end));
+                evicted.push(shadow);
+            }
+        }
+    }
+    for (start, end) in changed_ranges {
+        crate::descriptor::stage::changed(start, end);
+    }
+    for shadow in evicted {
+        BUFOBJ_EVICTED[0].fetch_add(1, Ordering::Relaxed);
+        BUFOBJ_EVICTED[1].fetch_add(shadow.written_counted, Ordering::Relaxed);
+        crate::host::retire_release(shadow.len as usize, shadow);
+    }
 }
 
 /// Of windows outside buffers, each given as its copy (the `Arc`'s
@@ -1951,12 +2081,14 @@ pub(crate) fn memory_line() {
     if upload_mapped() {
         tracing::info!(
             "  buffer objects' and taken buffers' copies written by the CPU in the card's memory (CLANCY_BUFOBJ_MAPPED): \
-             {} MB alive, {} made so far, {} made as before (L0 spill: {} MB alive, {} made)",
+             {} MB alive, {} made so far, {} made as before (L0 spill: {} MB alive, {} made; evicted {} / {} MB)",
             UPLOAD_MAPPED[0].load(Ordering::Relaxed) >> 20,
             UPLOAD_MAPPED[1].load(Ordering::Relaxed),
             UPLOAD_MAPPED[2].load(Ordering::Relaxed),
             UPLOAD_L0_SPILL[0].load(Ordering::Relaxed) >> 20,
             UPLOAD_L0_SPILL[1].load(Ordering::Relaxed),
+            BUFOBJ_EVICTED[0].load(Ordering::Relaxed),
+            BUFOBJ_EVICTED[1].load(Ordering::Relaxed) >> 20,
         );
     }
     tracing::info!(
@@ -2545,11 +2677,17 @@ impl Shadow {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
         // In card memory the CPU maps where asked (`CLANCY_BUFOBJ_MAPPED`).
-        // Once the VRAM cap is full on small cards (`CLANCY_BUFOBJ_L0_SPILL`),
-        // spill buffer objects to CPU-mapped L0 system memory (`shared_buffer`)
+        // Once the VRAM cap is full — or VRAM is already at/over its WDDM target —
+        // spill buffer objects straight to CPU-mapped L0 system memory (`shared_buffer`)
         // so they stay zero-staging without pushing VRAM past WDDM budget.
-        let mapped = upload_mapped_for(size);
-        let l0_spill = if mapped.is_none() && bufobj_l0_spill() {
+        let spill = bufobj_l0_spill();
+        let card_state = crate::cardmem::figures().map(|f| (f.used, f.target()));
+        let mapped = if uploaded_vram_allowed(spill, card_state) {
+            upload_mapped_for(size)
+        } else {
+            None
+        };
+        let l0_spill = if mapped.is_none() && spill {
             host()?.shared_buffer_pooled(crate::hostmem::Pool::Copies, size)
         } else {
             None
@@ -5048,8 +5186,18 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                     });
                 }
                 match &entry.object {
-                    // A buffer object in its class: its copy as made.
-                    Some(object) if object.in_class() => return Some(shadow.clone()),
+                    // A buffer object in its class: its copy as made. Stamp last use
+                    // once per frame for ReBAR VRAM copies so cold ones can be evicted
+                    // under VRAM pressure without dirtying hot cache lines per draw.
+                    Some(object) if object.in_class() => {
+                        if shadow.written_counted != 0 {
+                            let now = crate::host::moment();
+                            if shadow.used.load(Ordering::Relaxed) != now {
+                                shadow.used.store(now, Ordering::Relaxed);
+                            }
+                        }
+                        return Some(shadow.clone());
+                    }
                     // One that left its class: once its uploaded copy is
                     // replaced (below), the mirrored copy.
                     Some(_) if shadow.uploaded.is_some() => {}
@@ -5974,5 +6122,26 @@ mod retire_tests {
         assert!(!dropped.load(Ordering::SeqCst), "replaced shadow must not drop inline under BUFFERS.write()");
         drop(stale);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn small_card_vram_copy_caps_and_pressure_spill_gate() {
+        use super::{parse_card_most, parse_upload_mapped_most, uploaded_vram_allowed};
+        const MB: u64 = 1 << 20;
+        assert_eq!(parse_upload_mapped_most(None, true), 128 * MB);
+        assert_eq!(parse_upload_mapped_most(None, false), 1024 * MB);
+        assert_eq!(parse_upload_mapped_most(Some("256"), true), 256 * MB);
+        assert_eq!(parse_card_most(None, true), 128 * MB);
+        assert_eq!(parse_card_most(None, false), 1024 * MB);
+        assert_eq!(parse_card_most(Some("64"), true), 64 * MB);
+
+        // Under target with L0 spill: ReBAR VRAM allowed.
+        assert!(uploaded_vram_allowed(true, Some((5900 * MB, 6080 * MB))));
+        // At or past target with L0 spill: bypass ReBAR VRAM and spill straight to L0 RAM.
+        assert!(!uploaded_vram_allowed(true, Some((6080 * MB, 6080 * MB))));
+        assert!(!uploaded_vram_allowed(true, Some((6400 * MB, 6080 * MB))));
+        // Without L0 spill: always allowed (no L0 fallback).
+        assert!(uploaded_vram_allowed(false, Some((6400 * MB, 6080 * MB))));
+        assert!(uploaded_vram_allowed(true, None));
     }
 }

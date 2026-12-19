@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-pub const VICEFORGE_VERSION: &str = "4.0.9";
+pub const VICEFORGE_VERSION: &str = env!("VICEFORGE_VERSION");
 pub const REPO_URL: &str = "https://github.com/luizIK/ViceForge";
 pub const RELEASE_LATEST: &str = "https://github.com/luizIK/ViceForge/releases/latest";
 pub const RELEASE_API: &str = "https://api.github.com/repos/luizIK/ViceForge/releases/latest";
