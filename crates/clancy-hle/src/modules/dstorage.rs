@@ -808,14 +808,46 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// The workers' thread priority as `CLANCY_DSTORAGE_PRIORITY` names it: below normal (unset,
+/// `below`, anything else: as before), or `normal`, beside the title's threads.
+///
+/// ViceForge 4.1.8: on a 12-thread Ryzen 5 5600 the game runs bound by the processor (the GPU
+/// waited 2-11 ms of a 45 ms frame), and a fast drive asked 150-217 thousand reads a minute at
+/// 24-47 ms each from Submit (7 ms at 52 thousand): models and textures came in late. Below
+/// normal, the workers get the processor last exactly when they are needed most; `normal` is
+/// there to try that, at some cost to the frame.
+fn workers_at_normal(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("normal"))
+}
+
+/// [`workers_at_normal`] read once from `CLANCY_DSTORAGE_PRIORITY`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn workers_priority_normal() -> bool {
+    static NORMAL: OnceLock<bool> = OnceLock::new();
+    *NORMAL.get_or_init(|| {
+        let normal = workers_at_normal(std::env::var("CLANCY_DSTORAGE_PRIORITY").ok().as_deref());
+        tracing::info!(
+            normal,
+            "dstorage: workers' priority (CLANCY_DSTORAGE_PRIORITY=normal: beside the title's threads; unset: below \
+             normal)"
+        );
+        normal
+    })
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
+    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads
+    // unless asked otherwise (`workers_priority_normal`).
     unsafe {
         windows_sys::Win32::System::Threading::SetThreadPriority(
             windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            if workers_priority_normal() {
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
+            } else {
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL
+            },
         );
     }
     let mut lanes = scheduler.lock();
@@ -2432,6 +2464,16 @@ mod queue_tests {
             .unsubmitted
             .push(Command::Read(QueuedRequest::new(test_req(source_size, 0)), None));
         lanes.submit(id);
+    }
+
+    #[test]
+    fn the_workers_go_to_normal_priority_only_when_asked() {
+        assert!(!workers_at_normal(None));
+        assert!(!workers_at_normal(Some("below")));
+        assert!(!workers_at_normal(Some("")));
+        assert!(!workers_at_normal(Some("high")));
+        assert!(workers_at_normal(Some("normal")));
+        assert!(workers_at_normal(Some(" Normal ")));
     }
 
     #[test]
