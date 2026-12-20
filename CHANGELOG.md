@@ -1,6 +1,6 @@
 # ViceForge — histórico de versões
 
-Base atual (4.1.6): Clancy 1.9.8 (GPL-3.0-or-later; origem em NOTICE) com as mudanças do ViceForge por cima (rebase), Pacote 1 do PengVIn v0.3.0 (GPL-3.0-or-later) e otimizações de VRAM de curto e médio prazo para GPUs de 8 GB, compilado do código-fonte com `-C target-cpu=znver3` (ramo `main` em `luizIK/ViceForge`), MVFG v2+v4+v5+v6+v7 nativo em `crates/clancy-gpu/src/mvfg.hlsl` e launcher próprio ViceForge com envio de issues/logs e auto-updater via GitHub Releases, e OptiScaler v10 + FixFel + MFG Unlocker no zip completo da release (`third_party/optiscaler/`); opcional: OptiScaler v10 + FixFel + MFG Unlocker no lugar do frame gen do ViceForge (`optiscaler-ligar.cmd`) e no VODKA (`optiscaler-vodka-ligar.cmd`). Instalar: `atualizar-para-4.0.cmd`; recompilar: `tools\compilar-clancy.cmd`; voltar: `voltar-para-3.5.3.cmd`. Versões 3.0–3.5.3 usavam base Clancy 1.9.1; 1.0–2.7, Clancy 1.7.8.
+Base atual (4.1.7): Clancy 1.9.8 (GPL-3.0-or-later; origem em NOTICE) com as mudanças do ViceForge por cima (rebase), Pacote 1 do PengVIn v0.3.0 (GPL-3.0-or-later) e otimizações de VRAM de curto e médio prazo para GPUs de 8 GB, compilado do código-fonte com `-C target-cpu=znver3` (ramo `main` em `luizIK/ViceForge`), MVFG v2+v4+v5+v6+v7 nativo em `crates/clancy-gpu/src/mvfg.hlsl` e launcher próprio ViceForge com envio de issues/logs e auto-updater via GitHub Releases, e OptiScaler v10 + FixFel + MFG Unlocker no zip completo da release (`third_party/optiscaler/`); opcional: OptiScaler v10 + FixFel + MFG Unlocker no lugar do frame gen do ViceForge (`optiscaler-ligar.cmd`) e no VODKA (`optiscaler-vodka-ligar.cmd`). Instalar: `atualizar-para-4.0.cmd`; recompilar: `tools\compilar-clancy.cmd`; voltar: `voltar-para-3.5.3.cmd`. Versões 3.0–3.5.3 usavam base Clancy 1.9.1; 1.0–2.7, Clancy 1.7.8.
 
 SHA-256 dos binários:
 
@@ -32,6 +32,9 @@ SHA-256 dos binários:
 | clancy-mvfg-v3.exe | patches/mvfg-v3.hlsl | f3a65d17d8b011d7b4f396d5284196498fdd64e1a8e5241469fcce8383ab7f33 |
 | clancy-mvfg-v4.exe | patches/mvfg-v4.hlsl | ade2dbbc6160e5dd90f11182a0dc2d1fc13494748e08d3db1778e952c5a94cb5 |
 | clancy-mvfg-v5.exe | patches/mvfg-v5.hlsl | a3d4ff749c7a868b6ac6514e9f35ebd07fe683eeff0d1342fd7efffee6be4838 |
+
+## 4.1.7 — 19/12/2026
+**Mais passos na densidade de pedestres e de tráfego** (`crates/clancy-game/src/settings.rs`): além de 25%, 50%, 75% e 100%, agora também 60%, 65% e 70% — no launcher (grupo População) e no menu F10, valendo com o jogo aberto, como as outras. `CLANCY_CROWD_DENSITY` / `CLANCY_TRAFFIC_DENSITY` aceitam os mesmos valores. Teste novo em `settings.rs`; cache de shaders intacto.
 
 ## 4.1.6 — 19/12/2026
 **Texturas voltam a carregar rápido mantendo o fps da 4.1.5** (cache de shaders intacto em `manifest 290cb6fb8c87a80d.12`):

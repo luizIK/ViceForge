@@ -302,6 +302,18 @@ const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
 }
 
+/// The crowd's and the traffic's parts of the title's own numbers (ViceForge 4.1.7: 60, 65
+/// and 70% between 50 and 75%, for a step down from 75% that still fills the streets).
+const POPULATION_PARTS: &[Choice] = &[
+    c("25%", 0.25),
+    c("50%", 0.5),
+    c("60%", 0.6),
+    c("65%", 0.65),
+    c("70%", 0.7),
+    c("75%", 0.75),
+    c("100%", 1.0),
+];
+
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
@@ -725,7 +737,7 @@ pub const SETTINGS: &[Setting] = &[
         label: "Pedestrian density",
         about: "How many people the streets have, as a part of the title's own number (those of scenarios too): fewer is lighter on the processor. Changes as people come and go. Game build 1.0.2.1 only.",
         target: Target::Crowd,
-        choices: &[c("25%", 0.25), c("50%", 0.5), c("75%", 0.75), c("100%", 1.0)],
+        choices: POPULATION_PARTS,
         when: When::Now,
         env: Some("CLANCY_CROWD_DENSITY"),
     },
@@ -735,7 +747,7 @@ pub const SETTINGS: &[Setting] = &[
         label: "Traffic density",
         about: "How many vehicles drive the roads and stand parked, as a part of the title's own number: fewer is lighter on the processor. Changes as vehicles come and go. Game build 1.0.2.1 only.",
         target: Target::Traffic,
-        choices: &[c("25%", 0.25), c("50%", 0.5), c("75%", 0.75), c("100%", 1.0)],
+        choices: POPULATION_PARTS,
         when: When::Now,
         env: Some("CLANCY_TRAFFIC_DENSITY"),
     },
@@ -1041,6 +1053,19 @@ mod picture_effect_tests {
             // which is left out unless asked for.
             assert_eq!(target.layer_default(), Some(if key == "vignette" { "off" } else { "on" }));
             assert!(!target.in_block());
+        }
+    }
+
+    #[test]
+    fn the_crowd_and_traffic_take_60_65_and_70_percent_in_order() {
+        for key in ["crowd_density", "traffic_density"] {
+            let s = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            let parts: Vec<_> = s.choices.iter().map(|c| (c.text, c.value)).collect();
+            assert_eq!(
+                parts,
+                [("25%", 0.25), ("50%", 0.5), ("60%", 0.6), ("65%", 0.65), ("70%", 0.7), ("75%", 0.75), ("100%", 1.0)],
+                "{key}"
+            );
         }
     }
 
